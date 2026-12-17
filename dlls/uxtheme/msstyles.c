@@ -264,6 +264,17 @@ UINT MSSTYLES_GetThemeDPI(PTHEME_CLASS tc)
     return tc->dpi;
 }
 
+/* Compare identities before dereferencing a caller-supplied handle. Old theme
+ * handles and already closed classes must not activate the external profile. */
+PTHEME_CLASS MSSTYLES_GetActiveThemeClass(HTHEME theme)
+{
+    PTHEME_CLASS cls;
+    if (!tfActiveTheme || !theme) return NULL;
+    for (cls = tfActiveTheme->classes; cls; cls = cls->next)
+        if (cls == theme && cls->refcount > 0) return cls;
+    return NULL;
+}
+
 /***********************************************************************
  *      MSSTYLES_GetActiveThemeIni
  *

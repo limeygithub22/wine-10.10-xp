@@ -496,6 +496,7 @@ HRESULT UXTHEME_SetActiveTheme(PTHEME_FILE tf)
     hr = MSSTYLES_SetActiveTheme(tf, TRUE);
     if (bThemeActive)
     {
+        if (SUCCEEDED(hr)) UXTHEME_ApplyExternalFonts(tf);
         if (UXTHEME_GetSystemMetrics(&metrics))
             UXTHEME_SaveSystemMetrics(&metrics, FALSE);
     }

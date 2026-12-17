@@ -131,6 +131,7 @@ HRESULT WINAPI GetThemeFont(HTHEME hTheme, HDC hdc, int iPartId,
        logical screen DPI, as in GetThemeSysFont. */
     if (!hdc) hdc = screen_dc = GetDC(NULL);
     hr = MSSTYLES_GetPropertyFont(tp, hdc, pFont);
+    if (SUCCEEDED(hr)) UXTHEME_GetExternalPartFont(hTheme, hdc, iPartId, iStateId, iPropId, pFont);
     if (screen_dc) ReleaseDC(NULL, screen_dc);
     return hr;
 }

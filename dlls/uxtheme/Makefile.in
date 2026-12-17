@@ -8,6 +8,7 @@ SOURCES = \
 	buffer.c \
 	dialog.c \
 	draw.c \
+	font-profile.c \
 	main.c \
 	metric.c \
 	msstyles.c \
