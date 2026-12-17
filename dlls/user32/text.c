@@ -38,6 +38,7 @@
 #include "user_private.h"
 #include "wine/debug.h"
 #include "wine/heap.h"
+#include "wine/win4wine.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(text);
 
