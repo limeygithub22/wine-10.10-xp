@@ -34,6 +34,7 @@
 #include "msstyles.h"
 
 #include "wine/debug.h"
+#include "wine/win4wine.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(uxtheme);
 
@@ -733,7 +734,12 @@ HRESULT WINAPI SetWindowTheme(HWND hwnd, LPCWSTR pszSubAppName,
     if(SUCCEEDED(hr))
         hr = UXTHEME_SetWindowProperty(hwnd, atSubIdList, pszSubIdList);
     if(SUCCEEDED(hr))
-        SendMessageW(hwnd, WM_THEMECHANGED, 0, 0);
+    {
+        /* XP's comctl32 v6 controls keep the change number from wParam and
+         * reopen their theme only when it differs; a per-window change sends -1. */
+        WPARAM change = win4wine_external_shell() ? (WPARAM)-1 : 0;
+        SendMessageW(hwnd, WM_THEMECHANGED, change, 0);
+    }
     return hr;
 }
 
