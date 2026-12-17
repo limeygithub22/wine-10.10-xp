@@ -92,6 +92,36 @@ static void external_shell_draw_nonclient( HWND hwnd, HDC dc )
     if (draw) draw( hwnd, dc );
 }
 
+/* RDW_FRAME sends WM_NCPAINT even when only client pixels or the side and
+ * bottom borders were exposed, as when a bridged native window moves off its
+ * frame. Repaint just that part unless the update reaches the caption. */
+static void external_shell_paint_nonclient( HWND hwnd, HRGN update )
+{
+    RECT window, caption;
+    POINT origin = {0, 0};
+    HRGN clip;
+    HDC dc;
+
+    GetWindowRect( hwnd, &window );
+    ClientToScreen( hwnd, &origin );
+    SetRect( &caption, window.left, window.top, window.right, origin.y );
+    if ((UINT_PTR)update <= 1 || RectInRegion( update, &caption ) ||
+        !(clip = CreateRectRgn( 0, 0, 0, 0 )))
+    {
+        external_shell_draw_nonclient( hwnd, NULL );
+        return;
+    }
+    CombineRgn( clip, update, NULL, RGN_COPY );
+    /* The DC owns the clip region from here on. */
+    if (!(dc = NtUserGetDCEx( hwnd, clip, DCX_USESTYLE | DCX_WINDOW | DCX_INTERSECTRGN )))
+    {
+        DeleteObject( clip );
+        return;
+    }
+    external_shell_draw_nonclient( hwnd, dc );
+    NtUserReleaseDC( hwnd, dc );
+}
+
 static LRESULT external_shell_nonclient_hit( HWND hwnd, LPARAM point, LRESULT original )
 {
     HMODULE theme;
@@ -113,7 +143,7 @@ static void external_shell_nonclient_mouse( HWND hwnd, UINT msg )
     {
         GetCursorPos(&point);
         hit = SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(point.x, point.y));
-        if (hit != HTCLOSE && hit != HTMINBUTTON && hit != HTMAXBUTTON) hit = 0;
+        if (hit != HTCLOSE && hit != HTMINBUTTON && hit != HTMAXBUTTON && hit != HTHELP) hit = 0;
         NtUserTrackMouseEvent(&track);
     }
     if (hit != previous)
@@ -124,12 +154,176 @@ static void external_shell_nonclient_mouse( HWND hwnd, UINT msg )
     }
 }
 
+/* The caption's help button: track the press like the other caption buttons,
+ * then enter XP's context help mode, where the next click on a control sends
+ * it WM_HELP. Wine's default window procedure has neither. */
+static void external_shell_track_help( HWND hwnd )
+{
+    BOOL pressed = TRUE, previous;
+    MSG msg = {0};
+
+    if (!win4wine_external_shell()) return;
+    NtUserSetCapture( hwnd );
+    external_shell_draw_nonclient( hwnd, NULL );
+    for (;;)
+    {
+        if (!GetMessageW( &msg, 0, WM_MOUSEFIRST, WM_MOUSELAST )) break;
+        if (NtUserCallMsgFilter( &msg, MSGF_MAX )) continue;
+        if (msg.message == WM_LBUTTONUP) break;
+        if (msg.message != WM_MOUSEMOVE) continue;
+        previous = pressed;
+        pressed = SendMessageW( hwnd, WM_NCHITTEST, 0, MAKELPARAM( msg.pt.x, msg.pt.y ) ) == HTHELP;
+        if (pressed != previous) external_shell_draw_nonclient( hwnd, NULL );
+    }
+    NtUserReleaseCapture();
+    external_shell_draw_nonclient( hwnd, NULL );
+    if (pressed) SendMessageW( hwnd, WM_SYSCOMMAND, SC_CONTEXTHELP, MAKELPARAM( msg.pt.x, msg.pt.y ) );
+}
+
+static void external_shell_context_help( HWND hwnd )
+{
+    HCURSOR cursor = LoadCursorW( 0, (LPCWSTR)IDC_HELP );
+    MSG msg;
+
+    if (!win4wine_external_shell()) return;
+    NtUserSetCapture( hwnd );
+    NtUserSetCursor( cursor );
+    while (GetCapture() == hwnd)
+    {
+        if (!GetMessageW( &msg, 0, 0, 0 ))
+        {
+            NtUserPostQuitMessage( msg.wParam );
+            break;
+        }
+        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+        {
+            if (msg.wParam == VK_ESCAPE) break;
+            continue;
+        }
+        if (msg.message == WM_LBUTTONDOWN || msg.message == WM_NCLBUTTONDOWN)
+        {
+            HWND child = hwnd, next;
+            POINT point = msg.pt;
+            HELPINFO info = {sizeof(info)};
+
+            NtUserReleaseCapture();
+            if (WindowFromPoint( msg.pt ) != hwnd && !IsChild( hwnd, WindowFromPoint( msg.pt ) )) return;
+            for (;;)
+            {
+                POINT client = point;
+                ScreenToClient( child, &client );
+                next = ChildWindowFromPointEx( child, client, CWP_SKIPINVISIBLE );
+                if (!next || next == child) break;
+                child = next;
+            }
+            info.iContextType = HELPINFO_WINDOW;
+            info.iCtrlId = GetDlgCtrlID( child );
+            info.hItemHandle = child;
+            info.dwContextId = NtUserGetWindowContextHelpId( child );
+            info.MousePos = point;
+            SendMessageW( child, WM_HELP, 0, (LPARAM)&info );
+            return;
+        }
+        if (msg.message >= WM_MOUSEFIRST && msg.message <= WM_MOUSELAST) { NtUserSetCursor( cursor ); continue; }
+        if (msg.message >= WM_NCMOUSEMOVE && msg.message <= WM_NCMBUTTONDBLCLK) { NtUserSetCursor( cursor ); continue; }
+        TranslateMessage( &msg );
+        DispatchMessageW( &msg );
+    }
+    if (GetCapture() == hwnd) NtUserReleaseCapture();
+}
+
+/* XP captures the Start panel through WM_PRINT before its show animation.
+ * The win32u default only prints the parent; include visible descendants in
+ * the caller's DC for the explicitly selected external shell. */
+static LRESULT external_shell_print( HWND hwnd, HDC dc, LPARAM flags )
+{
+    RECT rect, window;
+    POINT origin = {0};
+    HWND child;
+    int saved;
+
+    if ((flags & PRF_CHECKVISIBLE) && !IsWindowVisible( hwnd )) return 0;
+    if (!(saved = SaveDC( dc ))) return 0;
+    GetClientRect( hwnd, &rect );
+    if (flags & PRF_NONCLIENT)
+    {
+        NtUserMessageCall( hwnd, WM_PRINT, (WPARAM)dc, PRF_NONCLIENT, 0, NtUserDefWindowProc, FALSE );
+        external_shell_draw_nonclient( hwnd, dc );
+        GetWindowRect( hwnd, &window );
+        MapWindowPoints( hwnd, NULL, &origin, 1 );
+        OffsetViewportOrgEx( dc, origin.x - window.left, origin.y - window.top, NULL );
+    }
+    IntersectClipRect( dc, rect.left, rect.top, rect.right, rect.bottom );
+    if (flags & PRF_ERASEBKGND) SendMessageW( hwnd, WM_ERASEBKGND, (WPARAM)dc, 0 );
+    if (flags & PRF_CLIENT) SendMessageW( hwnd, WM_PRINTCLIENT, (WPARAM)dc, flags );
+    if (flags & PRF_CHILDREN)
+    {
+        /* Paint bottom-to-top so overlapping siblings preserve their Z order. */
+        child = GetWindow( hwnd, GW_CHILD );
+        if (child) child = GetWindow( child, GW_HWNDLAST );
+        for (; child; child = GetWindow( child, GW_HWNDPREV ))
+        {
+            int child_saved;
+            if (!(GetWindowLongW( child, GWL_STYLE ) & WS_VISIBLE)) continue;
+            if (!(child_saved = SaveDC( dc ))) continue;
+            if (flags & PRF_NONCLIENT)
+            {
+                GetWindowRect( child, &window );
+                MapWindowPoints( NULL, hwnd, (POINT *)&window, 2 );
+                origin.x = window.left;
+                origin.y = window.top;
+            }
+            else
+            {
+                origin.x = origin.y = 0;
+                MapWindowPoints( child, hwnd, &origin, 1 );
+            }
+            OffsetViewportOrgEx( dc, origin.x, origin.y, NULL );
+            SendMessageW( child, WM_PRINT, (WPARAM)dc, flags & ~PRF_OWNED );
+            RestoreDC( dc, child_saved );
+        }
+    }
+    RestoreDC( dc, saved );
+    if (flags & PRF_OWNED)
+    {
+        POINT parent = {0};
+        MapWindowPoints( hwnd, NULL, &parent, 1 );
+        if (flags & PRF_NONCLIENT)
+        {
+            GetWindowRect( hwnd, &window );
+            parent.x = window.left;
+            parent.y = window.top;
+        }
+        child = GetTopWindow( NULL );
+        if (child) child = GetWindow( child, GW_HWNDLAST );
+        for (; child; child = GetWindow( child, GW_HWNDPREV ))
+        {
+            if (GetWindow( child, GW_OWNER ) != hwnd || !IsWindowVisible( child )) continue;
+            if (!(saved = SaveDC( dc ))) continue;
+            GetWindowRect( child, &window );
+            origin.x = window.left;
+            origin.y = window.top;
+            if (!(flags & PRF_NONCLIENT))
+            {
+                origin.x = origin.y = 0;
+                MapWindowPoints( child, NULL, &origin, 1 );
+            }
+            OffsetViewportOrgEx( dc, origin.x - parent.x, origin.y - parent.y, NULL );
+            SendMessageW( child, WM_PRINT, (WPARAM)dc, flags );
+            RestoreDC( dc, saved );
+        }
+    }
+    return 0;
+}
+
 /* The external shell's frames after DefWindowProc's own handling of MSG. */
 static LRESULT external_shell_defwnd( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, LRESULT result )
 {
     switch (msg)
     {
     case WM_NCPAINT:
+        external_shell_paint_nonclient( hwnd, (HRGN)wparam );
+        break;
     case WM_NCACTIVATE:
     case WM_SETTEXT:
     /* WM_SETICON repaints the caption with the classic code too, as when a
@@ -143,6 +337,12 @@ static LRESULT external_shell_defwnd( HWND hwnd, UINT msg, WPARAM wparam, LPARAM
         break;
     case WM_NCHITTEST:
         return external_shell_nonclient_hit( hwnd, lparam, result );
+    case WM_NCLBUTTONDOWN:
+        if (wparam == HTHELP) external_shell_track_help( hwnd );
+        break;
+    case WM_SYSCOMMAND:
+        if ((wparam & 0xfff0) == SC_CONTEXTHELP) external_shell_context_help( hwnd );
+        break;
     case WM_NCMOUSEMOVE:
     case WM_NCMOUSELEAVE:
         external_shell_nonclient_mouse( hwnd, msg );
@@ -173,6 +373,13 @@ LRESULT WINAPI DefWindowProcA( HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
     switch(msg)
     {
+    case WM_PRINT:
+        if (win4wine_external_shell() && (lParam & (PRF_CHILDREN | PRF_OWNED)))
+            result = external_shell_print( hwnd, (HDC)wParam, lParam );
+        else
+            result = NtUserMessageCall( hwnd, msg, wParam, lParam, 0, NtUserDefWindowProc, TRUE );
+        break;
+
     case WM_SYSCOMMAND:
         result = NC_HandleSysCommand( hwnd, wParam, lParam );
         break;
@@ -240,6 +447,13 @@ LRESULT WINAPI DefWindowProcW(
 
     switch(msg)
     {
+    case WM_PRINT:
+        if (win4wine_external_shell() && (lParam & (PRF_CHILDREN | PRF_OWNED)))
+            result = external_shell_print( hwnd, (HDC)wParam, lParam );
+        else
+            result = NtUserMessageCall( hwnd, msg, wParam, lParam, 0, NtUserDefWindowProc, FALSE );
+        break;
+
     case WM_SYSCOMMAND:
         result = NC_HandleSysCommand( hwnd, wParam, lParam );
         break;

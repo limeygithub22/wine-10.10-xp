@@ -29,6 +29,7 @@
 #include "user_private.h"
 #include "controls.h"
 #include "wine/debug.h"
+#include "wine/win4wine.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(graphics);
 
@@ -129,7 +130,12 @@ HRGN set_control_clipping( HDC hdc, const RECT *rect )
         DeleteObject( hrgn );
         hrgn = 0;
     }
-    DPtoLP( hdc, (POINT *)&rc, 2 );
+    /* WM_PRINT supplies logical client rectangles in a translated MM_TEXT DC.
+     * Converting their coordinates again subtracts the snapshot viewport and
+     * can intersect the control's clip with an unrelated, empty rectangle. */
+    if (GetMapMode( hdc ) != MM_TEXT ||
+        !win4wine_external_shell())
+        DPtoLP( hdc, (POINT *)&rc, 2 );
     if (GetLayout( hdc ) & LAYOUT_RTL)  /* compensate for the shifting done by IntersectClipRect */
     {
         rc.left++;

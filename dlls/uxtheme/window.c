@@ -29,6 +29,153 @@
 #include "wine/win4wine.h"
 
 static void themed_caption_geometry(HWND hwnd, HTHEME theme, RECT *caption, RECT buttons[3]);
+BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target);
+
+static const WCHAR region_property[] = L"Win4WineCaptionRegion";
+
+struct caption_region
+{
+    WNDPROC original;
+    HRGN managed;
+    BOOL updating, abandoned;
+};
+
+/* A move keeps the window's size, so its region and caption pixels stay. */
+static BOOL moved_only(UINT msg, LPARAM lparam)
+{
+    const WINDOWPOS *pos = (const WINDOWPOS *)lparam;
+    return msg == WM_WINDOWPOSCHANGED && (pos->flags & SWP_NOSIZE) &&
+           !(pos->flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_HIDEWINDOW));
+}
+
+static LRESULT CALLBACK caption_region_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    struct caption_region *region = (void *)GetPropW(hwnd, region_property);
+    WNDPROC original = region->original;
+    LRESULT result;
+
+    if (msg == WM_NCDESTROY)
+    {
+        if ((WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == caption_region_proc)
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)original);
+        RemovePropW(hwnd, region_property);
+        if (region->managed) DeleteObject(region->managed);
+        HeapFree(GetProcessHeap(), 0, region);
+        return CallWindowProcW(original, hwnd, msg, wparam, lparam);
+    }
+
+    result = CallWindowProcW(original, hwnd, msg, wparam, lparam);
+    if ((msg == WM_WINDOWPOSCHANGED || msg == WM_STYLECHANGED || msg == WM_DPICHANGED ||
+         msg == WM_THEMECHANGED) && GetPropW(hwnd, region_property) == (HANDLE)region && !region->updating &&
+        !moved_only(msg, lparam))
+        Win4WineDrawNonClient(hwnd, NULL);
+    return result;
+}
+
+static void caption_region_update(HWND hwnd, HTHEME theme, const RECT *caption, BOOL maximized)
+{
+    struct caption_region *region;
+    HRGN current, shape = NULL, body = NULL, copy = NULL;
+    RECT window;
+    DWORD process;
+    int kind;
+    BOOL applied;
+
+    GetWindowThreadProcessId(hwnd, &process);
+    if (process != GetCurrentProcessId()) return;
+    region = (void *)GetPropW(hwnd, region_property);
+    if (region && (region->updating || region->abandoned)) return;
+    if (!theme && (!region || !region->managed)) return;
+    if (!(current = CreateRectRgn(0, 0, 0, 0))) return;
+    kind = GetWindowRgn(hwnd, current);
+
+    /* An application region always wins, including one installed after ours. */
+    if (region && region->managed && (kind == ERROR || !EqualRgn(current, region->managed)))
+    {
+        DeleteObject(region->managed);
+        region->managed = NULL;
+        region->abandoned = TRUE;
+        goto done;
+    }
+    if (!region && kind != ERROR) goto done;
+
+    if (!theme)
+    {
+        region->updating = TRUE;
+        applied = SetWindowRgn(hwnd, NULL, FALSE);
+        if (GetPropW(hwnd, region_property) != (HANDLE)region) goto done;
+        region->updating = FALSE;
+        if (applied)
+        {
+            DeleteObject(region->managed);
+            region->managed = NULL;
+        }
+        goto done;
+    }
+
+    GetWindowRect(hwnd, &window);
+    if (FAILED(GetThemeBackgroundRegion(theme, NULL, maximized ? WP_MAXCAPTION : WP_CAPTION,
+                                        CS_ACTIVE, caption, &shape))) goto done;
+    body = CreateRectRgn(0, caption->bottom, window.right - window.left, window.bottom - window.top);
+    if (!body || CombineRgn(shape, shape, body, RGN_OR) == ERROR) goto done;
+    if (region && region->managed && EqualRgn(current, shape)) goto done;
+    copy = CreateRectRgn(0, 0, 0, 0);
+    if (!copy || CombineRgn(copy, shape, NULL, RGN_COPY) == ERROR) goto done;
+
+    if (!region)
+    {
+        if (!(region = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*region)))) goto done;
+        region->original = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if (!SetPropW(hwnd, region_property, (HANDLE)region))
+        {
+            HeapFree(GetProcessHeap(), 0, region);
+            goto done;
+        }
+        SetLastError(0);
+        if (!SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)caption_region_proc) && GetLastError())
+        {
+            RemovePropW(hwnd, region_property);
+            HeapFree(GetProcessHeap(), 0, region);
+            goto done;
+        }
+    }
+
+    region->updating = TRUE;
+    applied = SetWindowRgn(hwnd, shape, FALSE);
+    if (applied) shape = NULL; /* The window now owns this handle. */
+    if (GetPropW(hwnd, region_property) != (HANDLE)region) goto done;
+    region->updating = FALSE;
+    if (applied)
+    {
+        if (region->managed) DeleteObject(region->managed);
+        region->managed = copy;
+        copy = NULL;
+        /* The previous region clipped any frame painting done before this
+         * resize finished, and SetWindowRgn(..., FALSE) does not repaint.
+         * Repaint the non-client part that the larger region now shows,
+         * such as the right end of a menu bar after maximizing. */
+        if (kind != ERROR && CombineRgn(current, region->managed, current, RGN_DIFF) > NULLREGION)
+        {
+            RECT client;
+            POINT origin = {0, 0};
+            HRGN area = CreateRectRgn(0, 0, 0, 0);
+            GetClientRect(hwnd, &client);
+            ClientToScreen(hwnd, &origin);
+            if (area && CombineRgn(area, current, NULL, RGN_COPY) != ERROR)
+            {
+                OffsetRgn(area, window.left - origin.x, window.top - origin.y);
+                RedrawWindow(hwnd, NULL, area, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
+            }
+            if (area) DeleteObject(area);
+        }
+    }
+
+done:
+    if (copy) DeleteObject(copy);
+    if (body) DeleteObject(body);
+    if (shape) DeleteObject(shape);
+    DeleteObject(current);
+}
 
 /* Whether the caption is drawn active: as WM_NCACTIVATE last set it, as for
  * the classic caption (DefWindowProc's WM_ISACTIVEICON reports that state).
@@ -206,10 +353,13 @@ LRESULT WINAPI Win4WineNcHitTest(HWND hwnd, LPARAM coordinates, LRESULT original
     buttons[2].left -= margin;
     buttons[0].top = buttons[1].top = buttons[2].top = border_y;
     buttons[0].bottom = buttons[1].bottom = buttons[2].bottom = caption.bottom;
-    left = style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX) ? buttons[2].left : buttons[0].left;
+    left = style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX) ? buttons[2].left
+        : exstyle & WS_EX_CONTEXTHELP ? buttons[1].left : buttons[0].left;
     if (point.x < left || point.x >= window.right - window.left - border_x
         || point.y < border_y || point.y >= border_y + GetSystemMetrics(SM_CYCAPTION)) return original;
     if (PtInRect(&buttons[0], point)) return HTCLOSE;
+    if (!(style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) && (exstyle & WS_EX_CONTEXTHELP))
+        return PtInRect(&buttons[1], point) ? HTHELP : HTCAPTION;
     if (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX))
     {
         if ((style & WS_MAXIMIZEBOX) && PtInRect(&buttons[1], point)) return HTMAXBUTTON;
@@ -227,7 +377,7 @@ BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target)
     DWORD style = GetWindowLongW(hwnd, GWL_STYLE), exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
     RECT window, client, caption, part, text, buttons[3];
     POINT origin;
-    BOOL active, maximized;
+    BOOL active, maximized, caption_visible;
     int saved, border_x, border_y, caption_height, state;
     LOGFONTW lf;
     HFONT font = NULL;
@@ -236,12 +386,17 @@ BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target)
 
     if (!win4wine_external_shell()
         || (style & WS_CAPTION) != WS_CAPTION || (style & WS_CHILD)
-        || (exstyle & WS_EX_TOOLWINDOW)) return FALSE;
+        || (exstyle & WS_EX_TOOLWINDOW))
+    {
+        if (!target) caption_region_update(hwnd, NULL, NULL, FALSE);
+        return FALSE;
+    }
     if (!IsThemeActive())
     {
         UINT flags = DFCS_CAPTIONRESTORE;
         POINT cursor;
         int hit;
+        if (!target) caption_region_update(hwnd, NULL, NULL, FALSE);
         if (!GetPropW(hwnd, L"Win4WineMaximized") || !(style & WS_MAXIMIZEBOX)) return FALSE;
         dc = target ? target : GetWindowDC(hwnd);
         if (!dc) return FALSE;
@@ -292,13 +447,18 @@ BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target)
      * stretches the caption image over the whole SM_CYCAPTION, including the
      * row that would otherwise stay in the window colour above the client. */
     caption.bottom = max(caption.bottom, min(border_y + GetSystemMetrics(SM_CYCAPTION), client.top));
-    DrawThemeBackground(theme, dc, maximized ? WP_MAXCAPTION : WP_CAPTION, state, &caption, NULL);
+    if (!target) caption_region_update(hwnd, theme, &caption, maximized);
+    /* A target clipped to the borders skips the caption, the costly part. */
+    caption_visible = RectVisible(dc, &caption);
+    if (caption_visible)
+        DrawThemeBackground(theme, dc, maximized ? WP_MAXCAPTION : WP_CAPTION, state, &caption, NULL);
     part = window; part.top = caption.bottom; part.right = border_x;
     DrawThemeBackground(theme, dc, WP_FRAMELEFT, active ? FS_ACTIVE : FS_INACTIVE, &part, NULL);
     part = window; part.top = caption.bottom; part.left = window.right - border_x;
     DrawThemeBackground(theme, dc, WP_FRAMERIGHT, active ? FS_ACTIVE : FS_INACTIVE, &part, NULL);
     part = window; part.top = window.bottom - border_y;
     DrawThemeBackground(theme, dc, WP_FRAMEBOTTOM, active ? FS_ACTIVE : FS_INACTIVE, &part, NULL);
+    if (!caption_visible) goto done;
 
     text = caption;
     text.top = border_y;
@@ -349,6 +509,15 @@ BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target)
             DrawThemeBackground(theme, dc, WP_MINBUTTON, button_state, &part, NULL);
             text.right = part.left - 2;
         }
+        else if (exstyle & WS_EX_CONTEXTHELP)
+        {
+            /* XP puts the help button in the maximize button's place. */
+            part = buttons[1];
+            button_state = hit == HTHELP ? (GetKeyState(VK_LBUTTON) < 0 ? HBS_PUSHED : HBS_HOT) : HBS_NORMAL;
+            button_state = caption_button_state(hwnd, theme, WP_HELPBUTTON, button_state);
+            DrawThemeBackground(theme, dc, WP_HELPBUTTON, button_state, &part, NULL);
+            text.right = part.left - 2;
+        }
     }
     /* The caption font of SPI_GETNONCLIENTMETRICS, which applying the theme
      * set: above 96 DPI the theme's point size converted again would be a
@@ -367,6 +536,7 @@ BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target)
     text.bottom = text.top + GetSystemMetrics(SM_CYCAPTION);
     DrawThemeText(theme, dc, maximized ? WP_MAXCAPTION : WP_CAPTION, state, title, -1,
                   DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS, 0, &text);
+done:
     RestoreDC(dc, saved);
     if (font) DeleteObject(font);
     if (!target) ReleaseDC(hwnd, dc);

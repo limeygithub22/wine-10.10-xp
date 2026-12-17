@@ -27,6 +27,7 @@
 #include "user_private.h"
 #include "controls.h"
 #include "wine/debug.h"
+#include "wine/win4wine.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dialog);
 
@@ -524,6 +525,10 @@ static HWND DIALOG_CreateIndirect( HINSTANCE hInst, LPCVOID dlgTemplate,
         template.exStyle |= WS_EX_DLGMODALFRAME;
     if ((template.style & DS_CONTROL) || !(template.style & WS_CHILD))
         template.exStyle |= WS_EX_CONTROLPARENT;
+    /* Windows gives a DS_CONTEXTHELP dialog the extended style that shows the
+     * caption's help button; the opted-in external shell draws that button. */
+    if ((template.style & DS_CONTEXTHELP) && win4wine_external_shell())
+        template.exStyle |= WS_EX_CONTEXTHELP;
     AdjustWindowRectEx( &rect, template.style, (hMenu != 0), template.exStyle );
     pos.x = rect.left;
     pos.y = rect.top;
