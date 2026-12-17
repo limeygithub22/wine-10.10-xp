@@ -55,6 +55,9 @@ static BOOL bThemeActive = FALSE;
 static WCHAR szCurrentTheme[MAX_PATH];
 static WCHAR szCurrentColor[64];
 static WCHAR szCurrentSize[64];
+static HKEY theme_manager_watch_key;
+static HANDLE theme_change_event;
+static WPARAM theme_change_number;
 
 struct user_api_hook user_api = {0};
 
@@ -62,7 +65,8 @@ struct user_api_hook user_api = {0};
 
 static BOOL CALLBACK UXTHEME_broadcast_msg_enumchild (HWND hWnd, LPARAM msg)
 {
-    PostMessageW(hWnd, msg, 0, 0);
+    WPARAM change = msg == WM_THEMECHANGED && win4wine_external_shell() ? theme_change_number : 0;
+    PostMessageW(hWnd, msg, change, 0);
     return TRUE;
 }
 
@@ -71,11 +75,19 @@ static BOOL CALLBACK UXTHEME_broadcast_msg (HWND hWnd, LPARAM msg)
 {
     if (hWnd == NULL)
     {
+	if (msg == WM_THEMECHANGED && win4wine_external_shell())
+	{
+	    WPARAM change = GetTickCount();
+	    if (!change || change == theme_change_number) change = theme_change_number + 1;
+	    if (!change) change = 1;
+	    theme_change_number = change;
+	}
 	EnumWindows (UXTHEME_broadcast_msg, msg);
     }
     else
     {
-	PostMessageW(hWnd, msg, 0, 0);
+	WPARAM change = msg == WM_THEMECHANGED && win4wine_external_shell() ? theme_change_number : 0;
+	PostMessageW(hWnd, msg, change, 0);
 	EnumChildWindows (hWnd, UXTHEME_broadcast_msg_enumchild, msg);
     }
     return TRUE;
@@ -201,6 +213,97 @@ static void UXTHEME_LoadTheme(void)
         MSSTYLES_SetActiveTheme(NULL, FALSE);
         TRACE("Theming not active\n");
     }
+}
+
+/* Theme state is process-local, but XP's ApplyTheme broadcasts
+ * WM_THEMECHANGED to every process. Watch the registry key so a process can
+ * reload the newly selected style before repainting its windows. */
+static BOOL UXTHEME_ThemeConfigChanged(void)
+{
+    HKEY key;
+    DWORD size;
+    WCHAR active[10] = L"0";
+    WCHAR theme[MAX_PATH] = L"";
+    WCHAR color[ARRAY_SIZE(szCurrentColor)] = L"";
+    WCHAR style_size[ARRAY_SIZE(szCurrentSize)] = L"";
+    BOOL enabled;
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, szThemeManager, 0, KEY_QUERY_VALUE, &key))
+        return bThemeActive;
+
+    size = sizeof(active);
+    if (RegQueryValueExW(key, L"ThemeActive", NULL, NULL, (BYTE *)active, &size))
+        enabled = FALSE;
+    else
+        enabled = active[0] != '0';
+
+    if (enabled)
+    {
+        size = sizeof(color);
+        if (RegQueryValueExW(key, L"ColorName", NULL, NULL, (BYTE *)color, &size)) color[0] = 0;
+        size = sizeof(style_size);
+        if (RegQueryValueExW(key, L"SizeName", NULL, NULL, (BYTE *)style_size, &size)) style_size[0] = 0;
+        if (query_reg_path(key, L"DllName", theme)) theme[0] = 0;
+    }
+    RegCloseKey(key);
+
+    return enabled != bThemeActive || (enabled &&
+        (lstrcmpiW(theme, szCurrentTheme) || lstrcmpiW(color, szCurrentColor) ||
+         lstrcmpiW(style_size, szCurrentSize)));
+}
+
+static void UXTHEME_ArmThemeChangeWatch(void)
+{
+    LSTATUS status;
+
+    if (theme_manager_watch_key && theme_change_event &&
+        (status = RegNotifyChangeKeyValue(theme_manager_watch_key, FALSE, REG_NOTIFY_CHANGE_LAST_SET,
+                                          theme_change_event, TRUE)))
+        WARN("Failed to watch theme registry key: %ld\n", status);
+}
+
+static BOOL CALLBACK UXTHEME_post_own_theme_changed(HWND hwnd, LPARAM unused)
+{
+    DWORD pid;
+    if (GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId())
+        UXTHEME_broadcast_msg(hwnd, WM_THEMECHANGED);
+    return TRUE;
+}
+
+static void UXTHEME_RefreshTheme(void)
+{
+    if (!theme_change_event || WaitForSingleObject(theme_change_event, 0) != WAIT_OBJECT_0)
+        return;
+
+    if (UXTHEME_ThemeConfigChanged())
+    {
+        UXTHEME_LoadTheme();
+        /* The broadcast WM_THEMECHANGED may have come before the registry
+         * named the new style, and the windows laid themselves out for the
+         * old one (XP's taskbar sizes its Start button then): once more, now
+         * that this process has the new style. */
+        EnumWindows(UXTHEME_post_own_theme_changed, 0);
+    }
+    UXTHEME_ArmThemeChangeWatch();
+}
+
+static void UXTHEME_InitThemeChangeWatch(void)
+{
+    DWORD disposition;
+
+    if (!win4wine_external_shell()) return;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, szThemeManager, 0, NULL, 0,
+                        KEY_QUERY_VALUE | KEY_NOTIFY, NULL, &theme_manager_watch_key,
+                        &disposition))
+        return;
+    theme_change_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!theme_change_event)
+    {
+        RegCloseKey(theme_manager_watch_key);
+        theme_manager_watch_key = NULL;
+        return;
+    }
+    UXTHEME_ArmThemeChangeWatch();
 }
 
 /***********************************************************************/
@@ -519,12 +622,17 @@ void UXTHEME_InitSystem(HINSTANCE hInst)
     atDialogThemeEnabled = GlobalAddAtomW(L"ux_dialogtheme");
 
     UXTHEME_LoadTheme();
+    UXTHEME_InitThemeChangeWatch();
     ThemeHooksInstall();
 }
 
 void UXTHEME_UninitSystem(void)
 {
     ThemeHooksRemove();
+    if (theme_change_event) CloseHandle(theme_change_event);
+    if (theme_manager_watch_key) RegCloseKey(theme_manager_watch_key);
+    theme_change_event = NULL;
+    theme_manager_watch_key = NULL;
     MSSTYLES_SetActiveTheme(NULL, FALSE);
 
     GlobalDeleteAtom(atWindowTheme);
@@ -546,6 +654,7 @@ BOOL WINAPI IsAppThemed(void)
  */
 BOOL WINAPI IsThemeActive(void)
 {
+    UXTHEME_RefreshTheme();
     TRACE("\n");
     SetLastError(ERROR_SUCCESS);
     return bThemeActive;
@@ -632,6 +741,7 @@ static HTHEME open_theme_data(HWND hwnd, LPCWSTR pszClassList, DWORD flags, UINT
     LPCWSTR pszAppName;
     LPCWSTR pszUseClassList;
     HTHEME hTheme = NULL;
+    UXTHEME_RefreshTheme();
     TRACE("(%p,%s, %lx)\n", hwnd, debugstr_w(pszClassList), flags);
 
     if(!pszClassList)
@@ -978,6 +1088,7 @@ HRESULT WINAPI ApplyTheme(HTHEMEFILE hThemeFile, char *unknown, HWND hWnd)
     HRESULT hr;
     TRACE("(%p,%s,%p)\n", hThemeFile, unknown, hWnd);
     hr = UXTHEME_SetActiveTheme(hThemeFile);
+    UXTHEME_RefreshTheme();
     UXTHEME_broadcast_msg (NULL, WM_THEMECHANGED);
     return hr;
 }

@@ -80,6 +80,19 @@ static void default_ime_compositionA( HWND hwnd, WPARAM wparam, LPARAM lparam )
     HeapFree( GetProcessHeap(), 0, buf );
 }
 
+/* Refresh Wine's process-local theme state before repainting a broadcast
+ * WM_THEMECHANGED. The registry watcher consumes the change notification. */
+static void external_shell_refresh_theme(void)
+{
+    HMODULE theme;
+    BOOL (WINAPI *is_active)(void);
+    if (!win4wine_external_shell()) return;
+    theme = GetModuleHandleW(L"uxtheme.dll");
+    if (!theme) theme = LoadLibraryW(L"uxtheme.dll");
+    is_active = theme ? (void *)GetProcAddress(theme, "IsThemeActive") : NULL;
+    if (is_active) is_active();
+}
+
 /* Optional Window-part renderer provided by Wine's own uxtheme. */
 static void external_shell_draw_nonclient( HWND hwnd, HDC dc )
 {
@@ -321,6 +334,12 @@ static LRESULT external_shell_defwnd( HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 {
     switch (msg)
     {
+    case WM_THEMECHANGED:
+        if (!win4wine_external_shell()) break;
+        external_shell_refresh_theme();
+        if (!(GetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD))
+            NtUserRedrawWindow( hwnd, NULL, 0, RDW_FRAME | RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW );
+        break;
     case WM_NCPAINT:
         external_shell_paint_nonclient( hwnd, (HRGN)wparam );
         break;
