@@ -1566,7 +1566,7 @@
 # @ stub -arch=x86_64 uaw_wcschr
 # @ stub -arch=x86_64 uaw_wcscpy
 # @ stub -arch=x86_64 uaw_wcsicmp
-# @ stub -arch=x86_64 uaw_wcslen
+@ cdecl -arch=x86_64 uaw_wcslen(wstr)
 # @ stub -arch=x86_64 uaw_wcsrchr
 @ stdcall -arch=win64 UmsThreadYield(ptr)
 # @ stub -arch=x86_64 __misaligned_access

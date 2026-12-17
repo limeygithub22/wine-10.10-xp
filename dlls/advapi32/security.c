@@ -3180,6 +3180,68 @@ BOOL WINAPI SaferIdentifyLevel(DWORD count, SAFER_CODE_PROPERTIES *properties, S
 }
 
 /******************************************************************************
+ * SaferiIsExecutableFileType   [ADVAPI32.@]
+ *
+ * Report whether the path has an extension that runs code. Software
+ * restriction policies are not enforced here, so Windows' default list of
+ * executable types is used.
+ */
+BOOL WINAPI SaferiIsExecutableFileType(const WCHAR *path, BOOLEAN shell_execute)
+{
+    static const WCHAR * const types[] =
+    {
+        L"com", L"exe", L"bat", L"cmd", L"pif", L"scr", L"cpl", L"msi", L"msp",
+        L"msc", L"lnk", L"url", L"reg", L"inf", L"hta", L"chm", L"hlp", L"vbs",
+        L"vbe", L"js", L"jse", L"wsf", L"wsh", L"wsc", L"mst", L"ocx", L"crt",
+        L"ade", L"adp", L"bas", L"mdb", L"mde", L"sct", L"shs", L"ins", L"isp",
+        L"pcd"
+    };
+    const WCHAR *dot;
+    unsigned int i;
+
+    TRACE("(%s %d)\n", debugstr_w(path), shell_execute);
+    if (!path || !(dot = wcsrchr(path, '.')) || wcschr(dot, '\\')) return FALSE;
+    dot++;
+    for (i = 0; i < ARRAY_SIZE(types); i++)
+        if (!wcsicmp(dot, types[i])) return TRUE;
+    return FALSE;
+}
+
+/******************************************************************************
+ * SaferGetLevelInformation   [ADVAPI32.@]
+ *
+ * Every level is fully trusted: there are no software restriction policies.
+ */
+BOOL WINAPI SaferGetLevelInformation(SAFER_LEVEL_HANDLE handle, SAFER_OBJECT_INFO_CLASS infotype,
+                                     LPVOID buffer, DWORD size, LPDWORD needed)
+{
+    TRACE("(%p %u %p %lu %p)\n", handle, infotype, buffer, size, needed);
+    if (infotype == SaferObjectLevelId)
+    {
+        if (needed) *needed = sizeof(DWORD);
+        if (!buffer || size < sizeof(DWORD))
+        {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        *(DWORD *)buffer = SAFER_LEVELID_FULLYTRUSTED;
+        return TRUE;
+    }
+    if (needed) *needed = 0;
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+
+/******************************************************************************
+ * SaferRecordEventLogEntry   [ADVAPI32.@]
+ */
+BOOL WINAPI SaferRecordEventLogEntry(SAFER_LEVEL_HANDLE handle, LPCWSTR target, LPVOID reserved)
+{
+    TRACE("(%p %s %p)\n", handle, debugstr_w(target), reserved);
+    return TRUE;
+}
+
+/******************************************************************************
  * SaferSetLevelInformation   [ADVAPI32.@]
  */
 BOOL WINAPI SaferSetLevelInformation(SAFER_LEVEL_HANDLE handle, SAFER_OBJECT_INFO_CLASS infotype,

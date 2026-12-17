@@ -3835,6 +3835,14 @@ NTSTATUS WINAPI LdrQueryImageFileExecutionOptions( const UNICODE_STRING *key, LP
 /******************************************************************
  *		RtlDllShutdownInProgress  (NTDLL.@)
  */
+/******************************************************************************
+ * RtlIsThreadWithinLoaderCallout [NTDLL.@]
+ */
+BOOLEAN WINAPI RtlIsThreadWithinLoaderCallout(void)
+{
+    return FALSE;
+}
+
 BOOLEAN WINAPI RtlDllShutdownInProgress(void)
 {
     return process_detaching;

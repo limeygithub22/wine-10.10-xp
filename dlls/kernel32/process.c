@@ -991,3 +991,11 @@ BOOL WINAPI UmsThreadYield(void *param)
     SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
     return FALSE;
 }
+
+/***********************************************************************
+ *           uaw_wcslen   (KERNEL32.@)
+ */
+SIZE_T CDECL uaw_wcslen( const WCHAR *str )
+{
+    return (SIZE_T)lstrlenW( str );
+}
