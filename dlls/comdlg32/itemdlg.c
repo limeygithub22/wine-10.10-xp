@@ -600,6 +600,78 @@ static BOOL shell_item_exists(IShellItem* shellitem)
     return result;
 }
 
+/* Helpers for the XP shell, whose native shell32.dll lacks several Vista
+ * exports that comdlg32 imports. Resolve them at runtime and fall back to
+ * XP-available equivalents so file dialogs do not crash on missing stubs. */
+static FARPROC comdlg32_shell32_proc(const char *name)
+{
+    HMODULE h = GetModuleHandleW(L"shell32.dll");
+    return h ? GetProcAddress(h, name) : NULL;
+}
+
+static HRESULT comdlg32_create_item_from_idlist(PCIDLIST_ABSOLUTE pidl, REFIID riid, void **ppv)
+{
+    typedef HRESULT (WINAPI *fn_t)(PCIDLIST_ABSOLUTE, REFIID, void **);
+    fn_t fn = (fn_t)comdlg32_shell32_proc("SHCreateItemFromIDList");
+    if (fn) return fn(pidl, riid, ppv);
+    /* XP shell32 has SHCreateShellItem, which can build an item from an
+     * absolute pidl when both parents are NULL. */
+    if (IsEqualIID(riid, &IID_IShellItem) || IsEqualIID(riid, &IID_IUnknown))
+    {
+        typedef HRESULT (WINAPI *fn2_t)(LPCITEMIDLIST, IShellFolder *, LPCITEMIDLIST, IShellItem **);
+        fn2_t fn2 = (fn2_t)comdlg32_shell32_proc("SHCreateShellItem");
+        if (fn2) return fn2(NULL, NULL, (LPCITEMIDLIST)pidl, (IShellItem **)ppv);
+    }
+    return E_NOTIMPL;
+}
+
+static HRESULT comdlg32_get_idlist_from_object(IUnknown *punk, PIDLIST_ABSOLUTE *ppidl)
+{
+    typedef HRESULT (WINAPI *fn_t)(IUnknown *, PIDLIST_ABSOLUTE *);
+    fn_t fn = (fn_t)comdlg32_shell32_proc("SHGetIDListFromObject");
+    if (fn) return fn(punk, ppidl);
+    /* Fallbacks available on XP. */
+    {
+        IPersistIDList *persist;
+        HRESULT hr = IUnknown_QueryInterface(punk, &IID_IPersistIDList, (void **)&persist);
+        if (SUCCEEDED(hr))
+        {
+            hr = IPersistIDList_GetIDList(persist, ppidl);
+            IPersistIDList_Release(persist);
+            return hr;
+        }
+    }
+    {
+        IPersistFolder2 *pf2;
+        HRESULT hr = IUnknown_QueryInterface(punk, &IID_IPersistFolder2, (void **)&pf2);
+        if (SUCCEEDED(hr))
+        {
+            hr = IPersistFolder2_GetCurFolder(pf2, ppidl);
+            IPersistFolder2_Release(pf2);
+            return hr;
+        }
+    }
+    return E_NOINTERFACE;
+}
+
+static HRESULT comdlg32_get_item_from_object(IUnknown *punk, REFIID riid, void **ppv)
+{
+    typedef HRESULT (WINAPI *fn_t)(IUnknown *, REFIID, void **);
+    fn_t fn = (fn_t)comdlg32_shell32_proc("SHGetItemFromObject");
+    if (fn) return fn(punk, riid, ppv);
+    /* Fallback: idlist then item. */
+    {
+        PIDLIST_ABSOLUTE pidl = NULL;
+        HRESULT hr = comdlg32_get_idlist_from_object(punk, &pidl);
+        if (SUCCEEDED(hr))
+        {
+            hr = comdlg32_create_item_from_idlist(pidl, riid, ppv);
+            ILFree(pidl);
+        }
+        return hr;
+    }
+}
+
 static HRESULT on_default_action(FileDialogImpl *This)
 {
     IShellFolder *psf_parent, *psf_desktop;
@@ -619,7 +691,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
     }
     if(!file_count) return E_FAIL;
 
-    hr = SHGetIDListFromObject((IUnknown*)This->psi_folder, &current_folder);
+    hr = comdlg32_get_idlist_from_object((IUnknown*)This->psi_folder, &current_folder);
     if(FAILED(hr))
     {
         ERR("Failed to get pidl for current directory.\n");
@@ -739,8 +811,12 @@ static HRESULT on_default_action(FileDialogImpl *This)
                 This->psia_results = NULL;
             }
 
-            hr = SHCreateShellItemArray(NULL, psf_desktop, file_count, (PCUITEMID_CHILD_ARRAY)pidla,
-                                        &This->psia_results);
+            {
+                typedef HRESULT (WINAPI *sh_create_shell_item_array_t)(PCIDLIST_ABSOLUTE, IShellFolder *, UINT, PCUITEMID_CHILD_ARRAY, IShellItemArray **);
+                sh_create_shell_item_array_t fn = (sh_create_shell_item_array_t)comdlg32_shell32_proc("SHCreateShellItemArray");
+                if (fn) hr = fn(NULL, psf_desktop, file_count, (PCUITEMID_CHILD_ARRAY)pidla, &This->psia_results);
+                else hr = E_NOTIMPL;
+            }
 
             IShellFolder_Release(psf_desktop);
 
@@ -3504,7 +3580,7 @@ static HRESULT WINAPI IExplorerBrowserEvents_fnOnNavigationPending(IExplorerBrow
     HRESULT hr;
     TRACE("%p (%p)\n", This, pidlFolder);
 
-    hr = SHCreateItemFromIDList(pidlFolder, &IID_IShellItem, (void**)&psi);
+    hr = comdlg32_create_item_from_idlist(pidlFolder, &IID_IShellItem, (void**)&psi);
     if(SUCCEEDED(hr))
     {
         hr = events_OnFolderChanging(This, psi);
@@ -3540,7 +3616,7 @@ static HRESULT WINAPI IExplorerBrowserEvents_fnOnNavigationComplete(IExplorerBro
     if(This->psi_folder)
         IShellItem_Release(This->psi_folder);
 
-    hr = SHCreateItemFromIDList(pidlFolder, &IID_IShellItem, (void**)&This->psi_folder);
+    hr = comdlg32_create_item_from_idlist(pidlFolder, &IID_IShellItem, (void**)&This->psi_folder);
     if(FAILED(hr))
     {
         ERR("Failed to get the current folder.\n");
@@ -3692,8 +3768,12 @@ static HRESULT WINAPI ICommDlgBrowser3_fnOnStateChange(ICommDlgBrowser3 *iface,
         hr = IShellView_GetItemObject(shv, SVGIO_SELECTION, &IID_IDataObject, (void**)&new_selection);
         if(SUCCEEDED(hr))
         {
-            hr = SHCreateShellItemArrayFromDataObject(new_selection, &IID_IShellItemArray,
-                                                      (void**)&This->psia_selection);
+            {
+            typedef HRESULT (WINAPI *fn_t)(IDataObject *, REFIID, void **);
+            fn_t fn = (fn_t)comdlg32_shell32_proc("SHCreateShellItemArrayFromDataObject");
+            if (fn) hr = fn(new_selection, &IID_IShellItemArray, (void**)&This->psia_selection);
+            else hr = E_NOTIMPL;
+        }
             if(SUCCEEDED(hr))
             {
                 fill_filename_from_selection(This);
@@ -3723,11 +3803,11 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
     if(!This->current_filter && !(This->options & FOS_PICKFOLDERS))
         return S_OK;
 
-    hr = SHGetIDListFromObject((IUnknown*)shv, &parent_pidl);
+    hr = comdlg32_get_idlist_from_object((IUnknown*)shv, &parent_pidl);
     if(SUCCEEDED(hr))
     {
         LPITEMIDLIST full_pidl = ILCombine(parent_pidl, pidl);
-        hr = SHCreateItemFromIDList(full_pidl, &IID_IShellItem, (void**)&psi);
+        hr = comdlg32_create_item_from_idlist(full_pidl, &IID_IShellItem, (void**)&psi);
         ILFree(parent_pidl);
         ILFree(full_pidl);
     }
@@ -4815,7 +4895,7 @@ static HRESULT FileDialog_constructor(IUnknown *pUnkOuter, REFIID riid, void **p
     /* FIXME: The default folder setting should be restored for the
      * application if it was previously set. */
     SHGetDesktopFolder(&psf);
-    SHGetItemFromObject((IUnknown*)psf, &IID_IShellItem, (void**)&fdimpl->psi_defaultfolder);
+    comdlg32_get_item_from_object((IUnknown*)psf, &IID_IShellItem, (void**)&fdimpl->psi_defaultfolder);
     IShellFolder_Release(psf);
 
     hr = init_custom_controls(fdimpl);
