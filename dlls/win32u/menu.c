@@ -30,6 +30,7 @@
 #include "wine/debug.h"
 #include "vssym32.h"
 #include "vsstyle.h"
+#include "wine/win4wine.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(menu);
 WINE_DECLARE_DEBUG_CHANNEL(accel);
