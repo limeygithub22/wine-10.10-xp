@@ -105,15 +105,19 @@ static void user_draw_mdi_button( HDC hdc, enum NONCLIENT_BUTTON_TYPE type, RECT
 
     switch (type)
     {
+    case CAPTION_CLOSE_BUTTON:
     case MENU_CLOSE_BUTTON:
         flags = DFCS_CAPTIONCLOSE;
         break;
+    case CAPTION_MIN_BUTTON:
     case MENU_MIN_BUTTON:
         flags = DFCS_CAPTIONMIN;
         break;
+    case CAPTION_MAX_BUTTON:
     case MENU_MAX_BUTTON:
         flags = DFCS_CAPTIONMAX;
         break;
+    case CAPTION_RESTORE_BUTTON:
     case MENU_RESTORE_BUTTON:
         flags = DFCS_CAPTIONRESTORE;
         break;
@@ -137,6 +141,10 @@ void WINAPI USER_NonClientButtonDraw( HWND hwnd, HDC hdc, enum NONCLIENT_BUTTON_
 {
     switch (type)
     {
+    case CAPTION_CLOSE_BUTTON:
+    case CAPTION_MIN_BUTTON:
+    case CAPTION_MAX_BUTTON:
+    case CAPTION_RESTORE_BUTTON:
     case MENU_CLOSE_BUTTON:
     case MENU_MIN_BUTTON:
     case MENU_MAX_BUTTON:

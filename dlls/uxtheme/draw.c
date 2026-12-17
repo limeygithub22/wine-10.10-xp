@@ -38,6 +38,7 @@
 #include "uxthemedll.h"
 
 #include "wine/debug.h"
+#include "wine/win4wine.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(uxtheme);
 
@@ -1830,6 +1831,25 @@ HRESULT WINAPI DrawThemeTextEx(HTHEME hTheme, HDC hdc, int iPartId, int iStateId
     }
     oldTextColor = SetTextColor(hdc, textColor);
     oldBkMode = SetBkMode(hdc, TRANSPARENT);
+    if (win4wine_external_shell() &&
+        !(flags & (DT_CALCRECT | DT_MODIFYSTRING)) &&
+        !(options->dwFlags & ~(DTT_TEXTCOLOR | DTT_FONTPROP)))
+    {
+        int shadow_type;
+        POINT offset;
+        COLORREF shadow_color;
+        if (SUCCEEDED(GetThemeEnumValue(hTheme, iPartId, iStateId, TMT_TEXTSHADOWTYPE, &shadow_type)) &&
+            shadow_type == TST_SINGLE &&
+            SUCCEEDED(GetThemePosition(hTheme, iPartId, iStateId, TMT_TEXTSHADOWOFFSET, &offset)) &&
+            SUCCEEDED(GetThemeColor(hTheme, iPartId, iStateId, TMT_TEXTSHADOWCOLOR, &shadow_color)))
+        {
+            RECT shadow = *rect;
+            OffsetRect(&shadow, offset.x, offset.y);
+            SetTextColor(hdc, shadow_color);
+            DrawTextW(hdc, pszText, iCharCount, &shadow, flags);
+            SetTextColor(hdc, textColor);
+        }
+    }
     DrawTextW(hdc, pszText, iCharCount, rect, flags);
     SetBkMode(hdc, oldBkMode);
     SetTextColor(hdc, oldTextColor);

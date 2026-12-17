@@ -4856,6 +4856,10 @@ enum NONCLIENT_BUTTON_TYPE
     MENU_MAX_BUTTON,                 /* Menu max button */
     MENU_RESTORE_BUTTON,             /* Menu restore button */
     MENU_HELP_BUTTON,                /* Menu help button */
+    CAPTION_CLOSE_BUTTON,
+    CAPTION_MIN_BUTTON,
+    CAPTION_MAX_BUTTON,
+    CAPTION_RESTORE_BUTTON,
 };
 
 struct user_api_hook

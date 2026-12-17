@@ -22,6 +22,7 @@
 #include "user_private.h"
 #include "controls.h"
 #include "wine/debug.h"
+#include "wine/win4wine.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
 
@@ -79,6 +80,77 @@ static void default_ime_compositionA( HWND hwnd, WPARAM wparam, LPARAM lparam )
     HeapFree( GetProcessHeap(), 0, buf );
 }
 
+/* Optional Window-part renderer provided by Wine's own uxtheme. */
+static void external_shell_draw_nonclient( HWND hwnd, HDC dc )
+{
+    HMODULE theme;
+    BOOL (WINAPI *draw)(HWND, HDC);
+    if (!win4wine_external_shell()) return;
+    theme = GetModuleHandleW( L"uxtheme.dll" );
+    if (!theme) theme = LoadLibraryW( L"uxtheme.dll" );
+    draw = theme ? (void *)GetProcAddress( theme, "Win4WineDrawNonClient" ) : NULL;
+    if (draw) draw( hwnd, dc );
+}
+
+static LRESULT external_shell_nonclient_hit( HWND hwnd, LPARAM point, LRESULT original )
+{
+    HMODULE theme;
+    LRESULT (WINAPI *hit)(HWND, LPARAM, LRESULT);
+    if (!win4wine_external_shell()) return original;
+    theme = GetModuleHandleW( L"uxtheme.dll" );
+    hit = theme ? (void *)GetProcAddress( theme, "Win4WineNcHitTest" ) : NULL;
+    return hit ? hit( hwnd, point, original ) : original;
+}
+
+static void external_shell_nonclient_mouse( HWND hwnd, UINT msg )
+{
+    POINT point;
+    int hit = 0, previous;
+    TRACKMOUSEEVENT track = {sizeof(track), TME_NONCLIENT | TME_LEAVE, hwnd, 0};
+    if (!win4wine_external_shell()) return;
+    previous = HandleToLong(GetPropW(hwnd, L"Win4WineNcHot"));
+    if (msg == WM_NCMOUSEMOVE)
+    {
+        GetCursorPos(&point);
+        hit = SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(point.x, point.y));
+        if (hit != HTCLOSE && hit != HTMINBUTTON && hit != HTMAXBUTTON) hit = 0;
+        NtUserTrackMouseEvent(&track);
+    }
+    if (hit != previous)
+    {
+        if (hit) SetPropW(hwnd, L"Win4WineNcHot", LongToHandle(hit));
+        else RemovePropW(hwnd, L"Win4WineNcHot");
+        external_shell_draw_nonclient(hwnd, NULL);
+    }
+}
+
+/* The external shell's frames after DefWindowProc's own handling of MSG. */
+static LRESULT external_shell_defwnd( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, LRESULT result )
+{
+    switch (msg)
+    {
+    case WM_NCPAINT:
+    case WM_NCACTIVATE:
+    case WM_SETTEXT:
+    /* WM_SETICON repaints the caption with the classic code too, as when a
+     * folder window shows the icon of the folder it navigated to. */
+    case WM_SETICON:
+        external_shell_draw_nonclient( hwnd, NULL );
+        break;
+    case WM_PRINT:
+        if ((lparam & PRF_NONCLIENT) && !(lparam & (PRF_CHILDREN | PRF_OWNED)))
+            external_shell_draw_nonclient( hwnd, (HDC)wparam );
+        break;
+    case WM_NCHITTEST:
+        return external_shell_nonclient_hit( hwnd, lparam, result );
+    case WM_NCMOUSEMOVE:
+    case WM_NCMOUSELEAVE:
+        external_shell_nonclient_mouse( hwnd, msg );
+        break;
+    }
+    return result;
+}
+
 /***********************************************************************
  *              DefWindowProcA (USER32.@)
  *
@@ -131,6 +203,8 @@ LRESULT WINAPI DefWindowProcA( HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         result = NtUserMessageCall( hwnd, msg, wParam, lParam, 0, NtUserDefWindowProc, TRUE );
         break;
     }
+
+    result = external_shell_defwnd( hwnd, msg, wParam, lParam, result );
 
     SPY_ExitMessage( SPY_RESULT_DEFWND, hwnd, msg, result, wParam, lParam );
     return result;
@@ -195,6 +269,8 @@ LRESULT WINAPI DefWindowProcW(
         result = NtUserMessageCall( hwnd, msg, wParam, lParam, 0, NtUserDefWindowProc, FALSE );
         break;
     }
+    result = external_shell_defwnd( hwnd, msg, wParam, lParam, result );
+
     SPY_ExitMessage( SPY_RESULT_DEFWND, hwnd, msg, result, wParam, lParam );
     return result;
 }

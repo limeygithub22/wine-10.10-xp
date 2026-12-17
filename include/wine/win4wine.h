@@ -60,6 +60,7 @@ static inline enum win4wine_shell win4wine_shell(void)
 
 #else
 
+#include "winternl.h"
 #include "ntstatus.h"
 
 static inline int win4wine_shell_name_is( const WCHAR *name, unsigned int len, const char *expected )
