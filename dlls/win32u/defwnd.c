@@ -2388,6 +2388,10 @@ static LRESULT handle_nc_mouse_move( HWND hwnd, WPARAM wparam, LPARAM lparam )
 
     TRACE( "hwnd=%p wparam=%#lx lparam=%#lx\n", hwnd, (long)wparam, lparam );
 
+    pt.x = (short)LOWORD( lparam );
+    pt.y = (short)HIWORD( lparam );
+    track_menu_bar_hot_item( hwnd, wparam == HTMENU ? &pt : NULL );
+
     if (wparam != HTHSCROLL && wparam != HTVSCROLL)
         return 0;
 
@@ -2409,6 +2413,7 @@ static LRESULT handle_nc_mouse_leave( HWND hwnd )
 
     TRACE( "hwnd=%p\n", hwnd );
 
+    track_menu_bar_hot_item( hwnd, NULL );
     if (style & WS_HSCROLL)
         handle_scroll_event( hwnd, SB_HORZ, WM_NCMOUSELEAVE, pt );
     if (style & WS_VSCROLL)

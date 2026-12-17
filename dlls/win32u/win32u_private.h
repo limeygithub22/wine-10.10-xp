@@ -120,6 +120,7 @@ extern LRESULT popup_menu_window_proc( HWND hwnd, UINT message, WPARAM wparam, L
 extern BOOL set_window_menu( HWND hwnd, HMENU handle );
 extern void track_keyboard_menu_bar( HWND hwnd, UINT wparam, WCHAR ch );
 extern void track_mouse_menu_bar( HWND hwnd, INT ht, int x, int y );
+extern void track_menu_bar_hot_item( HWND hwnd, const POINT *pt );
 
 /* message.c */
 extern NTSTATUS send_hardware_message( HWND hwnd, UINT flags, const INPUT *input, LPARAM lparam );

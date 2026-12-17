@@ -10,6 +10,7 @@ SOURCES = \
 	draw.c \
 	font-profile.c \
 	main.c \
+	menu.c \
 	metric.c \
 	msstyles.c \
 	property.c \

@@ -1505,6 +1505,30 @@ static NTSTATUS WINAPI wow64_NtUserDragDropPost( void *arg, ULONG size )
     return dispatch_callback( NtUserDragDropPost, params32, size );
 }
 
+static NTSTATUS WINAPI wow64_NtUserMenuTheme( void *arg, ULONG size )
+{
+    struct menu_theme_params *params = arg;
+    struct
+    {
+        UINT op;
+        ULONG hwnd;
+        ULONG hdc;
+        INT part;
+        INT state;
+        RECT rect;
+    } params32;
+
+    params32.op = params->op;
+    params32.hwnd = HandleToUlong( params->hwnd );
+    params32.hdc = HandleToUlong( params->hdc );
+    params32.part = params->part;
+    params32.state = params->state;
+    params32.rect = params->rect;
+    /* struct menu_theme_metrics is the same in both */
+    return dispatch_callback( NtUserMenuTheme, &params32, sizeof(params32) );
+}
+
+
 ntuser_callback user_callbacks[] =
 {
     /* user32 callbacks */
@@ -1533,6 +1557,7 @@ ntuser_callback user_callbacks[] =
     wow64_NtUserDragDropDrag,
     wow64_NtUserDragDropDrop,
     wow64_NtUserDragDropPost,
+    wow64_NtUserMenuTheme,
 };
 
 C_ASSERT( ARRAYSIZE(user_callbacks) == NtUserCallCount );
