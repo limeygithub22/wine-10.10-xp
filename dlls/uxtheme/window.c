@@ -26,19 +26,58 @@
 #include "winuser.h"
 #include "uxthemedll.h"
 #include "vssym32.h"
+#include "wine/list.h"
 #include "wine/win4wine.h"
 
 static void themed_caption_geometry(HWND hwnd, HTHEME theme, RECT *caption, RECT buttons[3]);
 BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target);
-
-static const WCHAR region_property[] = L"Win4WineCaptionRegion";
+static BOOL draw_non_client(HWND hwnd, HDC target, BOOL paint);
 
 struct caption_region
 {
+    struct list entry;
+    HWND hwnd;
     WNDPROC original;
     HRGN managed;
     BOOL updating, abandoned;
 };
+
+/* The windows shaped here, kept in the process: the subclass looks its
+ * window up for every message, and a window property would ask wineserver
+ * each time. Only this process's windows are shaped. */
+static struct list regions = LIST_INIT(regions);
+static CRITICAL_SECTION regions_section;
+static CRITICAL_SECTION_DEBUG regions_section_debug =
+{
+    0, 0, &regions_section,
+    { &regions_section_debug.ProcessLocksList, &regions_section_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": regions_section") }
+};
+static CRITICAL_SECTION regions_section = { &regions_section_debug, -1, 0, 0, 0, 0 };
+
+static struct caption_region *find_region(HWND hwnd)
+{
+    struct caption_region *region, *found = NULL;
+    EnterCriticalSection(&regions_section);
+    LIST_FOR_EACH_ENTRY(region, &regions, struct caption_region, entry)
+        if (region->hwnd == hwnd) { found = region; break; }
+    LeaveCriticalSection(&regions_section);
+    return found;
+}
+
+static void add_region(struct caption_region *region)
+{
+    EnterCriticalSection(&regions_section);
+    list_add_head(&regions, &region->entry);
+    LeaveCriticalSection(&regions_section);
+}
+
+static void remove_region(struct caption_region *region)
+{
+    EnterCriticalSection(&regions_section);
+    list_remove(&region->entry);
+    LeaveCriticalSection(&regions_section);
+}
 
 /* A move keeps the window's size, so its region and caption pixels stay. */
 static BOOL moved_only(UINT msg, LPARAM lparam)
@@ -48,9 +87,19 @@ static BOOL moved_only(UINT msg, LPARAM lparam)
            !(pos->flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_HIDEWINDOW));
 }
 
+/* A resize has had its WM_NCPAINT already (SetWindowPos erases before it
+ * sends WM_WINDOWPOSCHANGED); only the region follows the new size, and the
+ * part it uncovers is painted then. Painting it all again made every step
+ * of a resize paint the frame twice. */
+static BOOL resized_only(UINT msg, LPARAM lparam)
+{
+    const WINDOWPOS *pos = (const WINDOWPOS *)lparam;
+    return msg == WM_WINDOWPOSCHANGED && !(pos->flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_HIDEWINDOW));
+}
+
 static LRESULT CALLBACK caption_region_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
-    struct caption_region *region = (void *)GetPropW(hwnd, region_property);
+    struct caption_region *region = find_region(hwnd);
     WNDPROC original = region->original;
     LRESULT result;
 
@@ -58,7 +107,7 @@ static LRESULT CALLBACK caption_region_proc(HWND hwnd, UINT msg, WPARAM wparam, 
     {
         if ((WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == caption_region_proc)
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)original);
-        RemovePropW(hwnd, region_property);
+        remove_region(region);
         if (region->managed) DeleteObject(region->managed);
         HeapFree(GetProcessHeap(), 0, region);
         return CallWindowProcW(original, hwnd, msg, wparam, lparam);
@@ -66,9 +115,9 @@ static LRESULT CALLBACK caption_region_proc(HWND hwnd, UINT msg, WPARAM wparam, 
 
     result = CallWindowProcW(original, hwnd, msg, wparam, lparam);
     if ((msg == WM_WINDOWPOSCHANGED || msg == WM_STYLECHANGED || msg == WM_DPICHANGED ||
-         msg == WM_THEMECHANGED) && GetPropW(hwnd, region_property) == (HANDLE)region && !region->updating &&
+         msg == WM_THEMECHANGED) && find_region(hwnd) == region && !region->updating &&
         !moved_only(msg, lparam))
-        Win4WineDrawNonClient(hwnd, NULL);
+        draw_non_client(hwnd, NULL, !resized_only(msg, lparam));
     return result;
 }
 
@@ -83,7 +132,7 @@ static void caption_region_update(HWND hwnd, HTHEME theme, const RECT *caption, 
 
     GetWindowThreadProcessId(hwnd, &process);
     if (process != GetCurrentProcessId()) return;
-    region = (void *)GetPropW(hwnd, region_property);
+    region = find_region(hwnd);
     if (region && (region->updating || region->abandoned)) return;
     if (!theme && (!region || !region->managed)) return;
     if (!(current = CreateRectRgn(0, 0, 0, 0))) return;
@@ -103,7 +152,7 @@ static void caption_region_update(HWND hwnd, HTHEME theme, const RECT *caption, 
     {
         region->updating = TRUE;
         applied = SetWindowRgn(hwnd, NULL, FALSE);
-        if (GetPropW(hwnd, region_property) != (HANDLE)region) goto done;
+        if (find_region(hwnd) != region) goto done;
         region->updating = FALSE;
         if (applied)
         {
@@ -125,16 +174,13 @@ static void caption_region_update(HWND hwnd, HTHEME theme, const RECT *caption, 
     if (!region)
     {
         if (!(region = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*region)))) goto done;
+        region->hwnd = hwnd;
         region->original = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        if (!SetPropW(hwnd, region_property, (HANDLE)region))
-        {
-            HeapFree(GetProcessHeap(), 0, region);
-            goto done;
-        }
+        add_region(region);
         SetLastError(0);
         if (!SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)caption_region_proc) && GetLastError())
         {
-            RemovePropW(hwnd, region_property);
+            remove_region(region);
             HeapFree(GetProcessHeap(), 0, region);
             goto done;
         }
@@ -143,7 +189,7 @@ static void caption_region_update(HWND hwnd, HTHEME theme, const RECT *caption, 
     region->updating = TRUE;
     applied = SetWindowRgn(hwnd, shape, FALSE);
     if (applied) shape = NULL; /* The window now owns this handle. */
-    if (GetPropW(hwnd, region_property) != (HANDLE)region) goto done;
+    if (find_region(hwnd) != region) goto done;
     region->updating = FALSE;
     if (applied)
     {
@@ -164,7 +210,7 @@ static void caption_region_update(HWND hwnd, HTHEME theme, const RECT *caption, 
             if (area && CombineRgn(area, current, NULL, RGN_COPY) != ERROR)
             {
                 OffsetRgn(area, window.left - origin.x, window.top - origin.y);
-                RedrawWindow(hwnd, NULL, area, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
+                RedrawWindow(hwnd, NULL, area, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN | RDW_ERASENOW);
             }
             if (area) DeleteObject(area);
         }
@@ -372,6 +418,40 @@ LRESULT WINAPI Win4WineNcHitTest(HWND hwnd, LPARAM coordinates, LRESULT original
  * geometry and hit testing. This is only enabled for the external XP shell. */
 BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target)
 {
+    return draw_non_client(hwnd, target, TRUE);
+}
+
+/* The band at the top of the window, in window coordinates, that
+ * Win4WineDrawNonClient covers with the caption image; FALSE when it would
+ * draw no caption. user32 leaves the band out of the classic WM_NCPAINT,
+ * whose caption and buttons were painted only to be painted over. */
+BOOL WINAPI Win4WineCaptionBand(HWND hwnd, RECT *band)
+{
+    DWORD style = GetWindowLongW(hwnd, GWL_STYLE), exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    RECT window, client, buttons[3];
+    POINT origin = {0, 0};
+    HTHEME theme;
+    int border_y;
+
+    if (!win4wine_external_shell() || (style & WS_CAPTION) != WS_CAPTION || (style & WS_CHILD) ||
+        (exstyle & WS_EX_TOOLWINDOW) || !IsThemeActive())
+        return FALSE;
+    if (!(theme = OpenThemeDataForDpi(NULL, L"Window", GetDpiForWindow(hwnd)))) return FALSE;
+    GetWindowRect(hwnd, &window);
+    GetClientRect(hwnd, &client);
+    ClientToScreen(hwnd, &origin);
+    OffsetRect(&client, origin.x - window.left, origin.y - window.top);
+    border_y = GetSystemMetrics(style & WS_THICKFRAME ? SM_CYFRAME : SM_CYDLGFRAME);
+    themed_caption_geometry(hwnd, theme, band, buttons);
+    /* As draw_non_client stretches the caption image. */
+    band->bottom = max(band->bottom, min(border_y + GetSystemMetrics(SM_CYCAPTION), client.top));
+    CloseThemeData(theme);
+    return TRUE;
+}
+
+/* Without PAINT, only the window's region follows its caption (TARGET NULL). */
+static BOOL draw_non_client(HWND hwnd, HDC target, BOOL paint)
+{
     HTHEME theme;
     HDC dc;
     DWORD style = GetWindowLongW(hwnd, GWL_STYLE), exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
@@ -397,7 +477,7 @@ BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target)
         POINT cursor;
         int hit;
         if (!target) caption_region_update(hwnd, NULL, NULL, FALSE);
-        if (!GetPropW(hwnd, L"Win4WineMaximized") || !(style & WS_MAXIMIZEBOX)) return FALSE;
+        if (!paint || !GetPropW(hwnd, L"Win4WineMaximized") || !(style & WS_MAXIMIZEBOX)) return FALSE;
         dc = target ? target : GetWindowDC(hwnd);
         if (!dc) return FALSE;
         saved = SaveDC(dc);
@@ -448,6 +528,7 @@ BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target)
      * row that would otherwise stay in the window colour above the client. */
     caption.bottom = max(caption.bottom, min(border_y + GetSystemMetrics(SM_CYCAPTION), client.top));
     if (!target) caption_region_update(hwnd, theme, &caption, maximized);
+    if (!paint) goto done;
     /* A target clipped to the borders skips the caption, the costly part. */
     caption_visible = RectVisible(dc, &caption);
     if (caption_visible)

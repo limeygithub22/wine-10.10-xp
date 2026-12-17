@@ -119,4 +119,5 @@
 @ stdcall SetWindowThemeAttribute(ptr long ptr long)
 
 @ stdcall Win4WineDrawNonClient(ptr ptr)
+@ stdcall Win4WineCaptionBand(ptr ptr)
 @ stdcall Win4WineNcHitTest(ptr long long)

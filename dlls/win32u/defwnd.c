@@ -1833,13 +1833,12 @@ static void nc_paint( HWND hwnd, HRGN clip, HDC target )
         else
             r.left = r.right - get_system_metrics( SM_CXVSCROLL ) + 1;
         r.top  = r.bottom - get_system_metrics( SM_CYHSCROLL ) + 1;
-            fill_rect( hdc, &r, get_sys_color_brush( COLOR_BTNFACE ) );
+        fill_rect( hdc, &r, get_sys_color_brush( COLOR_BTNFACE ) );
     }
 
     if (target) NtGdiRestoreDC( hdc, saved );
     else NtUserReleaseDC( hwnd, hdc );
 }
-
 
 static LRESULT handle_nc_paint( HWND hwnd , HRGN clip )
 {
@@ -1849,7 +1848,6 @@ static LRESULT handle_nc_paint( HWND hwnd , HRGN clip )
     if (style & WS_VISIBLE)
     {
                 nc_paint( hwnd, clip, NULL );
-
 
         if (parent == get_desktop_window())
             NtUserPostMessage( parent, WM_PARENTNOTIFY, WM_NCPAINT, (LPARAM)hwnd );
