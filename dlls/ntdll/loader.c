@@ -3237,6 +3237,59 @@ done:
     return status;
 }
 
+/* True in the external XP shell process (xp-explorer.exe). It loads its own
+ * shell32, shlwapi and comctl32 from beside the executable; KnownDlls would
+ * return the Wine builtin copies instead, whose export ordinals differ from
+ * the XP modules (for example shell32 ordinal 245 is SHTestTokenMembership
+ * in XP, but FixupOptionalComponents in Wine). */
+static BOOL win4wine_xp_shell_process(void)
+{
+    static const WCHAR exe_names[][16] = {
+        {'x','p','-','e','x','p','l','o','r','e','r','.','e','x','e',0},
+        {'x','p','e','x','p','l','o','r','e','r','.','e','x','e',0}
+    };
+    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+    unsigned int i, len = image->Length / sizeof(WCHAR), nlen;
+
+    if (!win4wine_external_shell()) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(exe_names); i++)
+    {
+        nlen = wcslen( exe_names[i] );
+        if (len >= nlen && !wcsicmp( image->Buffer + len - nlen, exe_names[i] )) return TRUE;
+    }
+    return FALSE;
+}
+
+/* True when the executable sits beside xp-explorer.exe (helper processes the
+ * XP shell starts use the XP comctl32 from that folder too). */
+static BOOL win4wine_xp_shell_dir(void)
+{
+    static const WCHAR exe_name[] = {'x','p','-','e','x','p','l','o','r','e','r','.','e','x','e',0};
+    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+    WCHAR *path, *p;
+    BOOL ret = FALSE;
+
+    if (!win4wine_external_shell()) return FALSE;
+    if (!(path = RtlAllocateHeap( GetProcessHeap(), 0, image->Length + sizeof(exe_name) ))) return FALSE;
+    memcpy( path, image->Buffer, image->Length );
+    path[image->Length / sizeof(WCHAR)] = 0;
+    if ((p = wcsrchr( path, '\\' )))
+    {
+        wcscpy( p + 1, exe_name );
+        ret = RtlDoesFileExists_U( path );
+    }
+    RtlFreeHeap( GetProcessHeap(), 0, path );
+    return ret;
+}
+
+static BOOL win4wine_skip_known_dll( const WCHAR *libname )
+{
+    if (win4wine_xp_shell_process())
+        return !wcsicmp( libname, L"comctl32.dll" ) || !wcsicmp( libname, L"shell32.dll" ) ||
+               !wcsicmp( libname, L"shlwapi.dll" );
+    return !wcsicmp( libname, L"comctl32.dll" ) && win4wine_xp_shell_dir();
+}
+
 /***********************************************************************
  *	find_dll_file
  *
@@ -3274,9 +3327,9 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
                 TRACE( "Skipping file search for %s.\n", debugstr_w(libname) );
                 return STATUS_DLL_NOT_FOUND;
             }
-            /* With the opt-in, let comctl32 resolve beside the executable so the
-               external shell keeps its own v6 copy instead of the known DLL. */
-            if (!(win4wine_external_shell() && !wcsicmp( libname, L"comctl32.dll" )) &&
+            /* The XP shell's shell32, shlwapi and comctl32 live beside its
+               executable and must win over KnownDlls. */
+            if (!win4wine_skip_known_dll( libname ) &&
                 !open_known_dll( libname, nt_name, pwm, mapping, image_info, id )) return STATUS_SUCCESS;
         }
     }
