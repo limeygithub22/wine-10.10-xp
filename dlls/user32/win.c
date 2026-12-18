@@ -283,6 +283,23 @@ HWND WIN_CreateWindowEx( CREATESTRUCTW *cs, LPCWSTR className, HINSTANCE module,
     WCHAR name_buf[8];
     HMENU menu;
 
+    /* The external XP taskbar asks for a "Button" Start button. Native XP
+     * comctl32 gives classic controls there, so use our themed Button class
+     * from the separate win4wine-controls module for that one window. */
+    if (!IS_INTRESOURCE(className) && !wcsicmp(className, L"Button") && cs->hwndParent
+        && win4wine_external_shell())
+    {
+        WCHAR parent_class[64];
+        if (GetClassNameW(cs->hwndParent, parent_class, ARRAY_SIZE(parent_class))
+            && !wcsicmp(parent_class, L"Shell_TrayWnd"))
+        {
+            HMODULE controls = LoadLibraryW(L"win4wine-controls.dll");
+            BOOL (WINAPI *reg_start)(void) = controls
+                ? (void *)GetProcAddress(controls, "Win4WineRegisterStartButton") : NULL;
+            if (reg_start && reg_start()) className = L"Win4WineStartButton";
+        }
+    }
+
     if (!get_class_info( module, className, &info, &class, FALSE )) return FALSE;
 
     TRACE("%s %s%s%s ex=%08lx style=%08lx %d,%d %dx%d parent=%p menu=%p inst=%p params=%p\n",

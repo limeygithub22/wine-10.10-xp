@@ -198,3 +198,4 @@
 @ stdcall RegisterClassNameW(wstr)
 @ stdcall UninitializeFlatSB(long)
 @ stdcall _TrackMouseEvent(ptr)
+@ stdcall Win4WineRegisterStartButton()

@@ -797,6 +797,10 @@ static inline void parse_init_nonclient (struct PARSENONCLIENTSTATE* state)
         &state->metrics, 0);
     SystemParametersInfoW (SPI_GETICONTITLELOGFONT, sizeof (LOGFONTW),
         &state->iconTitleFont, 0);
+    /* XP's visual styles give menu bars 19 pixels at 96 DPI unless the theme
+     * overrides MenuBarHeight; a larger menu font still raises it later. */
+    if (win4wine_external_shell())
+        state->metrics.iMenuHeight = MulDiv(19, GetDpiForSystem(), 96);
 
     SetThreadDpiAwarenessContext(old_context);
 }
@@ -1453,10 +1457,12 @@ static BOOL prepare_alpha (HBITMAP bmp, BOOL* hasAlpha, BOOL *hasDefaultTranspar
     /* AlphaBlend() wants premultiplied alpha, so do that now */
     while (n-- > 0)
     {
-        int a = p[3]+1;
-        p[0] = (p[0] * a) >> 8;
-        p[1] = (p[1] * a) >> 8;
-        p[2] = (p[2] * a) >> 8;
+        unsigned int a = p[3];
+        /* XP truncates colour * alpha / 255; the +1 rounding made light
+         * pixels one step too bright around alpha edges. */
+        p[0] = (p[0] * a) / 255;
+        p[1] = (p[1] * a) / 255;
+        p[2] = (p[2] * a) / 255;
         p += 4;
     }
 

@@ -101,12 +101,18 @@ BOOL WINAPI IsThemeDialogTextureEnabled(HWND hwnd)
 HRESULT WINAPI DrawThemeParentBackground(HWND hwnd, HDC hdc, RECT *prc)
 {
     RECT rt;
-    POINT org;
+    POINT org, child_org = { 0, 0 };
     HWND hParent;
     HRGN clip = NULL;
     int hasClip = -1;
-    
+    BOOL child_origin = win4wine_external_shell();
+
     TRACE("(%p,%p,%p)\n", hwnd, hdc, prc);
+
+    /* Taskbar children ask their parent for a background that the native
+     * taskbar paints with the theme, not with the classic face colour. */
+    if (xp_taskbar_backdrop(hwnd, hdc, prc)) return S_OK;
+
     hParent = GetParent(hwnd);
     if(!hParent)
         hParent = hwnd;
@@ -126,7 +132,16 @@ HRESULT WINAPI DrawThemeParentBackground(HWND hwnd, HDC hdc, RECT *prc)
         MapWindowPoints(hwnd, hParent, (LPPOINT)&rt, 2);
     }
 
-    OffsetViewportOrgEx(hdc, -rt.left, -rt.top, &org);
+    /* XP draws the parent at the child's own origin; prc only limits the
+     * update region. This keeps partial repaints of transparent children from
+     * sampling the wrong part of the parent. */
+    if (child_origin)
+    {
+        MapWindowPoints(hwnd, hParent, &child_org, 1);
+        OffsetViewportOrgEx(hdc, -child_org.x, -child_org.y, &org);
+    }
+    else
+        OffsetViewportOrgEx(hdc, -rt.left, -rt.top, &org);
 
     SendMessageW(hParent, WM_ERASEBKGND, (WPARAM)hdc, 0);
     SendMessageW(hParent, WM_PRINTCLIENT, (WPARAM)hdc, PRF_CLIENT);
@@ -1990,15 +2005,20 @@ HRESULT WINAPI DrawThemeTextEx(HTHEME hTheme, HDC hdc, int iPartId, int iStateId
         POINT offset;
         COLORREF shadow_color;
         if (SUCCEEDED(GetThemeEnumValue(hTheme, iPartId, iStateId, TMT_TEXTSHADOWTYPE, &shadow_type)) &&
-            shadow_type == TST_SINGLE &&
+            (shadow_type == TST_SINGLE || shadow_type == TST_CONTINUOUS) &&
             SUCCEEDED(GetThemePosition(hTheme, iPartId, iStateId, TMT_TEXTSHADOWOFFSET, &offset)) &&
             SUCCEEDED(GetThemeColor(hTheme, iPartId, iStateId, TMT_TEXTSHADOWCOLOR, &shadow_color)))
         {
-            RECT shadow = *rect;
-            OffsetRect(&shadow, offset.x, offset.y);
-            SetTextColor(hdc, shadow_color);
-            DrawTextW(hdc, pszText, iCharCount, &shadow, flags);
-            SetTextColor(hdc, textColor);
+            if (shadow_type == TST_SINGLE)
+            {
+                RECT shadow = *rect;
+                OffsetRect(&shadow, offset.x, offset.y);
+                SetTextColor(hdc, shadow_color);
+                DrawTextW(hdc, pszText, iCharCount, &shadow, flags);
+                SetTextColor(hdc, textColor);
+            }
+            else
+                xp_draw_soft_text_shadow(hdc, pszText, iCharCount, flags, rect, offset, shadow_color);
         }
     }
     DrawTextW(hdc, pszText, iCharCount, rect, flags);
@@ -2410,6 +2430,9 @@ BOOL WINAPI IsThemeBackgroundPartiallyTransparent(HTHEME hTheme, int iPartId,
 
     GetThemeEnumValue(hTheme, iPartId, iStateId, TMT_BGTYPE, &bgtype);
 
+    /* A part that draws nothing is see-through on XP: the notification
+     * area's toolbar then fills its buffer from the parent. */
+    if (bgtype == BT_NONE && win4wine_external_shell()) return TRUE;
     if (bgtype != BT_IMAGEFILE) return FALSE;
 
     if (FAILED(UXTHEME_LoadImage(hTheme, iPartId, iStateId, &rect, FALSE, &bmpSrc, &rcSrc,

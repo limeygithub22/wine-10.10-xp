@@ -54,6 +54,7 @@
 #include "uxtheme.h"
 #include "vssym32.h"
 #include "wine/debug.h"
+#include "wine/win4wine.h"
 
 #include "comctl32.h"
 #include "uiautomationclient.h"
@@ -96,7 +97,36 @@ typedef struct _BUTTON_INFO
         HBITMAP bitmap;
         HANDLE  image; /* Duplicated handle used for drawing. */
     } u;
+    BOOL             xp_start; /* the XP taskbar's Start button class */
 } BUTTON_INFO;
+
+/* Our own registered class for the external XP taskbar's Start button. The
+ * native taskbar's other controls stay untouched. */
+static BOOL is_xp_start_button( HWND hwnd )
+{
+    WCHAR name[64];
+
+    return win4wine_external_shell() && GetClassNameW( hwnd, name, ARRAY_SIZE(name) ) &&
+           !wcscmp( name, L"Win4WineStartButton" );
+}
+
+static BOOL xp_start_button( const BUTTON_INFO *info )
+{
+    return info->xp_start;
+}
+
+static HTHEME xp_start_theme( const BUTTON_INFO *info )
+{
+    if (!xp_start_button( info ) || !IsThemeActive()) return NULL;
+    return GetWindowTheme( info->hwnd );
+}
+
+/* The Start button's image list belongs to the native comctl32 loaded in the
+ * XP shell process, so its API is the one that can read and draw it. */
+static HMODULE xp_start_image_module( const BUTTON_INFO *info )
+{
+    return xp_start_button( info ) ? GetModuleHandleW( L"comctl32.dll" ) : NULL;
+}
 
 static UINT BUTTON_CalcLayoutRects( const BUTTON_INFO *infoPtr, HDC hdc, RECT *labelRc, RECT *imageRc, RECT *textRc );
 static void PB_Paint( const BUTTON_INFO *infoPtr, HDC hDC, UINT action );
@@ -321,7 +351,8 @@ HRGN set_control_clipping( HDC hdc, const RECT *rect )
         DeleteObject( hrgn );
         hrgn = 0;
     }
-    DPtoLP( hdc, (POINT *)&rc, 2 );
+    if (!win4wine_external_shell() || GetMapMode( hdc ) != MM_TEXT)
+        DPtoLP( hdc, (POINT *)&rc, 2 );
     if (GetLayout( hdc ) & LAYOUT_RTL)  /* compensate for the shifting done by IntersectClipRect */
     {
         rc.left++;
@@ -508,6 +539,8 @@ static LRESULT CALLBACK BUTTON_WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, L
         infoPtr->hwnd = hWnd;
         infoPtr->parent = cs->hwndParent;
         infoPtr->style = cs->style;
+        infoPtr->xp_start = is_xp_start_button( hWnd );
+        if (infoPtr->xp_start) SetRect( &infoPtr->text_margin, 1, 1, 1, 1 );
         infoPtr->split_style = BCSS_STRETCH;
         infoPtr->glyph = (HIMAGELIST)0x36;  /* Marlett down arrow char code */
         infoPtr->glyph_size.cx = get_default_glyph_size(infoPtr);
@@ -1086,7 +1119,22 @@ static LRESULT CALLBACK BUTTON_WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, L
 
         if (!size) return FALSE;
 
-        return btnGetIdealSizeFunc[btn_type](infoPtr, size);
+        {
+            BOOL ret = btnGetIdealSizeFunc[btn_type](infoPtr, size);
+            HTHEME theme = xp_start_theme(infoPtr);
+            RECT content = {0, 0, size->cx, size->cy}, bg;
+
+            /* The themed button image is not the window's minimum size: add
+             * the theme's content padding around the measured label. */
+            if (ret && theme && GetWindowTextLengthW(hWnd) &&
+                SUCCEEDED(GetThemeBackgroundExtent(theme, NULL, BP_PUSHBUTTON, PBS_NORMAL,
+                                                    &content, &bg)))
+            {
+                size->cx = bg.right - bg.left;
+                size->cy = bg.bottom - bg.top;
+            }
+            return ret;
+        }
     }
 
     case WM_NCHITTEST:
@@ -1105,12 +1153,15 @@ static RECT BUTTON_GetTextRect(const BUTTON_INFO *infoPtr, HDC hdc, const WCHAR 
     LONG exStyle = GetWindowLongW(infoPtr->hwnd, GWL_EXSTYLE);
     UINT dtStyle = BUTTON_BStoDT(style, exStyle);
     HFONT hPrevFont;
+    HTHEME theme = xp_start_theme(infoPtr);
     RECT rect = {0};
 
     rect.right = maxWidth;
     hPrevFont = SelectObject(hdc, infoPtr->font);
-    /* Calculate height without DT_VCENTER and DT_BOTTOM to get the correct height */
-    DrawTextW(hdc, text, -1, &rect, (dtStyle & ~(DT_VCENTER | DT_BOTTOM)) | DT_CALCRECT);
+    /* The measured label uses the theme's own text extent for the Start button. */
+    if (!theme || FAILED(GetThemeTextExtent(theme, hdc, BP_PUSHBUTTON, PBS_NORMAL, text, -1,
+                                             dtStyle & ~(DT_VCENTER | DT_BOTTOM), &rect, &rect)))
+        DrawTextW(hdc, text, -1, &rect, (dtStyle & ~(DT_VCENTER | DT_BOTTOM)) | DT_CALCRECT);
     if (hPrevFont) SelectObject(hdc, hPrevFont);
 
     return rect;
@@ -1256,10 +1307,21 @@ static SIZE BUTTON_GetImageSize(const BUTTON_INFO *infoPtr)
     /* ImageList has priority over image */
     if (infoPtr->imagelist.himl)
     {
-        int scx, scy;
-        ImageList_GetIconSize(infoPtr->imagelist.himl, &scx, &scy);
+        int scx = 0, scy = 0;
+        HMODULE module = xp_start_image_module(infoPtr);
+        BOOL (WINAPI *get_size)(HIMAGELIST, int *, int *) = module
+            ? (void *)GetProcAddress(module, "ImageList_GetIconSize") : ImageList_GetIconSize;
+
+        if (get_size) get_size(infoPtr->imagelist.himl, &scx, &scy);
         size.cx = scx;
         size.cy = scy;
+        if (module)
+        {
+            /* XP's Button draws the Start image list DPI-scaled (ILD_DPISCALE). */
+            UINT dpi = GetDpiForWindow(infoPtr->hwnd);
+            size.cx = MulDiv(scx, dpi, 96);
+            size.cy = MulDiv(scy, dpi, 96);
+        }
     }
     else if (infoPtr->u.image)
     {
@@ -1744,9 +1806,16 @@ static void BUTTON_DrawImage(const BUTTON_INFO *infoPtr, HDC hdc, HBRUSH hbr, UI
 {
     if (infoPtr->imagelist.himl)
     {
-        int i = (ImageList_GetImageCount(infoPtr->imagelist.himl) == 1) ? 0 : get_draw_state(infoPtr) - 1;
+        HMODULE module = xp_start_image_module(infoPtr);
+        int (WINAPI *get_count)(HIMAGELIST) = module
+            ? (void *)GetProcAddress(module, "ImageList_GetImageCount") : ImageList_GetImageCount;
+        BOOL (WINAPI *draw_image)(HIMAGELIST, int, HDC, int, int, UINT) = module
+            ? (void *)GetProcAddress(module, "ImageList_Draw") : ImageList_Draw;
+        int count = get_count ? get_count(infoPtr->imagelist.himl) : 1;
+        int i = (count == 1) ? 0 : get_draw_state(infoPtr) - 1;
 
-        ImageList_Draw(infoPtr->imagelist.himl, i, hdc, rect->left, rect->top, ILD_NORMAL);
+        if (draw_image) draw_image(infoPtr->imagelist.himl, i, hdc, rect->left, rect->top,
+                                   ILD_NORMAL | (module ? ILD_DPISCALE : 0));
     }
     else
     {
@@ -2777,10 +2846,13 @@ static void PB_ThemedPaint(HTHEME theme, const BUTTON_INFO *infoPtr, HDC hDC, in
     if (IsThemeBackgroundPartiallyTransparent(theme, BP_PUSHBUTTON, state))
     {
         DrawThemeParentBackground(infoPtr->hwnd, hDC, NULL);
-        /* Tests show that the brush from WM_CTLCOLORBTN is used for filling background after a
-         * DrawThemeParentBackground() call */
-        brush = (HBRUSH)SendMessageW(parent, WM_CTLCOLORBTN, (WPARAM)hDC, (LPARAM)infoPtr->hwnd);
-        FillRect(hDC, &bgRect, brush ? brush : GetSysColorBrush(COLOR_BTNFACE));
+        /* The Start button keeps the themed taskbar in its rounded corners;
+         * the taskbar's WM_CTLCOLORBTN brush would paint over it. */
+        if (!xp_start_button(infoPtr))
+        {
+            brush = (HBRUSH)SendMessageW(parent, WM_CTLCOLORBTN, (WPARAM)hDC, (LPARAM)infoPtr->hwnd);
+            FillRect(hDC, &bgRect, brush ? brush : GetSysColorBrush(COLOR_BTNFACE));
+        }
     }
     DrawThemeBackground(theme, hDC, BP_PUSHBUTTON, state, &bgRect, NULL);
 
@@ -3232,7 +3304,7 @@ static void CL_ThemedPaint(HTHEME theme, const BUTTON_INFO *infoPtr, HDC hDC, in
     }
 }
 
-void BUTTON_Register(void)
+static void register_button_class( const WCHAR *name )
 {
     WNDCLASSW wndClass;
 
@@ -3243,6 +3315,21 @@ void BUTTON_Register(void)
     wndClass.cbWndExtra = sizeof(BUTTON_INFO *);
     wndClass.hCursor = LoadCursorW(0, (LPWSTR)IDC_ARROW);
     wndClass.hbrBackground = NULL;
-    wndClass.lpszClassName = WC_BUTTONW;
+    wndClass.lpszClassName = name;
     RegisterClassW(&wndClass);
+}
+
+void BUTTON_Register(void)
+{
+    register_button_class( WC_BUTTONW );
+}
+
+/* Called by user32 in the XP shell process, through win4wine-controls.dll. */
+BOOL WINAPI Win4WineRegisterStartButton(void)
+{
+    WNDCLASSW wc;
+
+    if (GetClassInfoW( COMCTL32_hModule, L"Win4WineStartButton", &wc )) return TRUE;
+    register_button_class( L"Win4WineStartButton" );
+    return GetClassInfoW( COMCTL32_hModule, L"Win4WineStartButton", &wc );
 }

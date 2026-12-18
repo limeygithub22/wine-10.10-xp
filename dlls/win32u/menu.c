@@ -1025,6 +1025,9 @@ static BOOL set_menu_item_info( struct menu_item *menu, const MENUITEMINFOW *inf
 
     if (!menu->text && !(menu->fType & MFT_OWNERDRAW) && !menu->hbmpItem)
         menu->fType |= MFT_SEPARATOR;
+    /* XP reports every separator as grayed, whatever created it. */
+    if ((menu->fType & MFT_SEPARATOR) && win4wine_external_shell())
+        menu->fState |= MFS_GRAYED;
 
     TRACE( "to: %s\n", debugstr_menuitem( menu ));
     return TRUE;
@@ -1588,6 +1591,51 @@ INT WINAPI NtUserMenuItemFromPoint( HWND hwnd, HMENU handle, int x, int y )
 /**********************************************************************
  *           NtUserGetSystemMenu    (win32u.@)
  */
+/* Wine system menus belong to one process. The XP taskbar is another
+ * process and asks for the system menu of foreign windows only to check and
+ * send SC_MINIMIZE/SC_MAXIMIZE. Keep a small per-caller copy for that use.
+ * Caller holds the user lock. */
+static HMENU foreign_sys_menu( HWND hwnd, BOOL revert )
+{
+    static struct { HWND hwnd; HMENU menu; } cache[1024];
+    unsigned int i, empty = ARRAY_SIZE(cache);
+    DWORD style = get_window_long( hwnd, GWL_STYLE );
+
+    if (!(style & WS_SYSMENU)) return 0;
+
+    for (i = 0; i < ARRAY_SIZE(cache); i++)
+    {
+        if (cache[i].hwnd == hwnd) break;
+        if (cache[i].hwnd && !is_window( cache[i].hwnd ))
+        {
+            NtUserDestroyMenu( cache[i].menu );
+            cache[i].hwnd = 0;
+        }
+        if (!cache[i].hwnd && empty == ARRAY_SIZE(cache)) empty = i;
+    }
+
+    if (i == ARRAY_SIZE(cache))
+    {
+        if (revert || empty == ARRAY_SIZE(cache)) return 0;
+        if (!(cache[i = empty].menu = copy_sys_popup( FALSE ))) return 0;
+        cache[i].hwnd = hwnd;
+    }
+
+    if (revert)
+    {
+        NtUserDestroyMenu( cache[i].menu );
+        cache[i].hwnd = 0;
+        cache[i].menu = 0;
+        return 0;
+    }
+
+    NtUserEnableMenuItem( cache[i].menu, SC_MINIMIZE, MF_BYCOMMAND |
+                          ((style & WS_MINIMIZEBOX) ? MF_ENABLED : MF_GRAYED) );
+    NtUserEnableMenuItem( cache[i].menu, SC_MAXIMIZE, MF_BYCOMMAND |
+                          ((style & WS_MAXIMIZEBOX) ? MF_ENABLED : MF_GRAYED) );
+    return cache[i].menu;
+}
+
 HMENU WINAPI NtUserGetSystemMenu( HWND hwnd, BOOL revert )
 {
     WND *win = get_win_ptr( hwnd );
@@ -1596,8 +1644,15 @@ HMENU WINAPI NtUserGetSystemMenu( HWND hwnd, BOOL revert )
     if (win == WND_DESKTOP || !win) return 0;
     if (win == WND_OTHER_PROCESS)
     {
-        if (is_window( hwnd )) FIXME( "not supported on other process window %p\n", hwnd );
-        return 0;
+        if (!win4wine_external_shell())
+        {
+            if (is_window( hwnd )) FIXME( "not supported on other process window %p\n", hwnd );
+            return 0;
+        }
+        user_lock();
+        retvalue = foreign_sys_menu( hwnd, revert );
+        user_unlock();
+        return retvalue;
     }
 
     if (win->hSysMenu && revert)
@@ -2031,6 +2086,33 @@ static HBITMAP get_arrow_bitmap(void)
     return arrow_bitmap;
 }
 
+/* XP popup menus reserve the check mark width for the submenu arrow column
+ * and draw a 4x7 triangle three pixels in from the item's right edge. */
+static BOOL use_xp_menu_metrics(void)
+{
+    return win4wine_external_shell();
+}
+
+static HBITMAP get_xp_arrow_bitmap(void)
+{
+    static const BYTE bits[14] = { 0x7f, 0xff, 0x3f, 0xff, 0x1f, 0xff, 0x0f,
+                                   0xff, 0x1f, 0xff, 0x3f, 0xff, 0x7f, 0xff };
+    static HBITMAP arrow_bitmap;
+
+    if (!arrow_bitmap)
+        arrow_bitmap = NtGdiCreateBitmap( 4, 7, 1, 1, bits );
+    return arrow_bitmap;
+}
+
+static UINT arrow_column_width(void)
+{
+    BITMAP bm;
+
+    if (use_xp_menu_metrics()) return get_system_metrics( SM_CXMENUCHECK );
+    NtGdiExtGetObjectW( get_arrow_bitmap(), sizeof(bm), &bm );
+    return bm.bmWidth;
+}
+
 /* Get the size of a bitmap item */
 static void get_bitmap_item_size( struct menu_item *item, SIZE *size, HWND owner )
 {
@@ -2131,13 +2213,11 @@ static void calc_menu_item_size( HDC hdc, struct menu_item *item, HWND owner, IN
     UINT check_bitmap_width = get_system_metrics( SM_CXMENUCHECK );
     UINT arrow_bitmap_width;
     INT item_height;
-    BITMAP bm;
     WCHAR *p;
 
     TRACE( "dc=%p owner=%p (%d,%d) item %s\n", hdc, owner, org_x, org_y, debugstr_menuitem( item ));
 
-    NtGdiExtGetObjectW( get_arrow_bitmap(), sizeof(bm), &bm );
-    arrow_bitmap_width = bm.bmWidth;
+    arrow_bitmap_width = arrow_column_width();
 
     if (!menucharsize.cx)
     {
@@ -2371,6 +2451,15 @@ static void draw_popup_arrow( HDC hdc, RECT rect, UINT arrow_width, UINT arrow_h
     HDC mem_hdc = NtGdiCreateCompatibleDC( hdc );
     HBITMAP prev_bitmap;
 
+    if (use_xp_menu_metrics())
+    {
+        prev_bitmap = NtGdiSelectBitmap( mem_hdc, get_xp_arrow_bitmap() );
+        NtGdiBitBlt( hdc, rect.right - 7, rect.top + (rect.bottom - rect.top - 7) / 2,
+                     4, 7, mem_hdc, 0, 0, SRCCOPY, 0, 0 );
+        NtGdiSelectBitmap( mem_hdc, prev_bitmap );
+        NtGdiDeleteObjectApp( mem_hdc );
+        return;
+    }
     prev_bitmap = NtGdiSelectBitmap( mem_hdc, get_arrow_bitmap() );
     NtGdiBitBlt( hdc, rect.right - arrow_width - 1,
                  (rect.top + rect.bottom - arrow_height) / 2,
@@ -2684,7 +2773,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
     {
         BITMAP bmp;
         NtGdiExtGetObjectW( get_arrow_bitmap(), sizeof(bmp), &bmp );
-        arrow_width = bmp.bmWidth;
+        arrow_width = arrow_column_width();
         arrow_height = bmp.bmHeight;
     }
 
@@ -2973,7 +3062,9 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
             if ((item->text[i] == '\t') || (item->text[i] == '\b'))
                 break;
 
-        if (item->fState & MF_GRAYED)
+        if ((item->fState & MF_GRAYED) && flat_menu && use_xp_menu_metrics())
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color( COLOR_GRAYTEXT ), NULL );
+        else if (item->fState & MF_GRAYED)
         {
             if (!(item->fState & MF_HILITE) )
             {
@@ -3001,7 +3092,9 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
                 format = DT_RIGHT | DT_VCENTER | DT_SINGLELINE;
             }
 
-            if (item->fState & MF_GRAYED)
+            if ((item->fState & MF_GRAYED) && flat_menu && use_xp_menu_metrics())
+                NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color( COLOR_GRAYTEXT ), NULL );
+            else if (item->fState & MF_GRAYED)
             {
                 if (!(item->fState & MF_HILITE) )
                 {
@@ -3361,9 +3454,18 @@ static void calc_popup_menu_size( struct menu *menu, UINT max_height )
 
     menu->nTotalHeight = menu->items_rect.bottom;
 
-    /* space for the border */
-    OffsetRect( &menu->items_rect, MENU_MARGIN, MENU_MARGIN );
-    menu->Height = menu->items_rect.bottom + MENU_MARGIN;
+    /* space for the border; XP lifts popup items one pixel and keeps that
+     * pixel in the overall popup height. */
+    if (use_xp_menu_metrics())
+    {
+        OffsetRect( &menu->items_rect, MENU_MARGIN, MENU_MARGIN - 1 );
+        menu->Height = menu->items_rect.bottom + MENU_MARGIN + 1;
+    }
+    else
+    {
+        OffsetRect( &menu->items_rect, MENU_MARGIN, MENU_MARGIN );
+        menu->Height = menu->items_rect.bottom + MENU_MARGIN;
+    }
     menu->Width = menu->items_rect.right + MENU_MARGIN;
 
     /* Adjust popup height if it exceeds maximum */
@@ -3788,7 +3890,7 @@ static HMENU show_sub_popup( HWND owner, HMENU hmenu, BOOL select_first, UINT fl
                 rect.left += get_system_metrics( SM_CXBORDER );
             else
                 rect.left += item_rect.right - get_system_metrics( SM_CXBORDER );
-            rect.top += item_rect.top - MENU_MARGIN;
+            rect.top += item_rect.top - MENU_MARGIN + (use_xp_menu_metrics() ? 1 : 0);
             rect.right = item_rect.left - item_rect.right + get_system_metrics( SM_CXBORDER );
             rect.bottom = item_rect.top - item_rect.bottom - 2 * MENU_MARGIN;
         }

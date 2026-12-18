@@ -26,6 +26,11 @@
 #include <uxtheme.h>
 #include <msstyles.h>
 
+void xp_shell_theme_hook(HWND hwnd, const WCHAR *app, const WCHAR *classes);
+BOOL xp_taskbar_backdrop(HWND hwnd, HDC dc, const RECT *clip);
+void xp_draw_soft_text_shadow(HDC hdc, LPCWSTR text, int count, DWORD flags,
+                              const RECT *rect, POINT offset, COLORREF color);
+
 typedef HANDLE HTHEMEFILE;
 
 /**********************************************************************
