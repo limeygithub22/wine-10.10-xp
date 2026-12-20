@@ -51,6 +51,7 @@
 #include "winbase.h"
 #include "wingdi.h"
 #include "winuser.h"
+#include "shellapi.h"
 #include "uxtheme.h"
 #include "vssym32.h"
 #include "wine/debug.h"
@@ -572,6 +573,39 @@ static LRESULT CALLBACK BUTTON_WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, L
         }
         infoPtr->state = BST_UNCHECKED;
         OpenThemeData( hWnd, WC_BUTTONW );
+
+        /* The XP taskbar's Start button keeps the Windows flag in shell32.dll;
+         * the native shell does not hand it to Wine as an image list, so load
+         * it here so the button shows the flag alongside "start". */
+        if (infoPtr->xp_start && !infoPtr->imagelist.himl)
+        {
+            HICON icon = NULL;
+            UINT n = ExtractIconExA( "shell32.dll", -40, &icon, NULL, 1 );
+            if (n && icon)
+            {
+                ICONINFO ii;
+                int cx = 16, cy = 16;
+                if (GetIconInfo( icon, &ii ))
+                {
+                    BITMAP bm;
+                    if (ii.hbmColor && GetObjectW( ii.hbmColor, sizeof(bm), &bm ))
+                    {
+                        cx = bm.bmWidth;
+                        cy = bm.bmHeight;
+                    }
+                    if (ii.hbmMask) DeleteObject( ii.hbmMask );
+                    if (ii.hbmColor) DeleteObject( ii.hbmColor );
+                }
+                infoPtr->imagelist.himl = ImageList_Create( cx, cy, ILC_COLOR32 | ILC_MASK, 1, 1 );
+                if (infoPtr->imagelist.himl)
+                {
+                    ImageList_AddIcon( infoPtr->imagelist.himl, icon );
+                    SetRect( &infoPtr->imagelist.margin, 0, 0, 0, 0 );
+                    infoPtr->imagelist.uAlign = BUTTON_IMAGELIST_ALIGN_LEFT;
+                }
+                DestroyIcon( icon );
+            }
+        }
 
         parent = GetParent( hWnd );
         if (parent)
