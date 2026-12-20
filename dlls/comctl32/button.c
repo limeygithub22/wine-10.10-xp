@@ -580,7 +580,10 @@ static LRESULT CALLBACK BUTTON_WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, L
         if (infoPtr->xp_start && !infoPtr->imagelist.himl)
         {
             HICON icon = NULL;
-            UINT n = ExtractIconExA( "shell32.dll", -40, &icon, NULL, 1 );
+            HMODULE hShell = LoadLibraryA( "shell32.dll" );
+            UINT (WINAPI *pExtractIconExA)(LPCSTR, INT, HICON *, HICON *, UINT) = NULL;
+            if (hShell) pExtractIconExA = (UINT (WINAPI *)(LPCSTR, INT, HICON *, HICON *, UINT))GetProcAddress( hShell, "ExtractIconExA" );
+            UINT n = pExtractIconExA ? pExtractIconExA( "shell32.dll", -40, &icon, NULL, 1 ) : 0;
             if (n && icon)
             {
                 ICONINFO ii;
@@ -605,6 +608,7 @@ static LRESULT CALLBACK BUTTON_WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, L
                 }
                 DestroyIcon( icon );
             }
+            if (hShell) FreeLibrary( hShell );
         }
 
         parent = GetParent( hWnd );
